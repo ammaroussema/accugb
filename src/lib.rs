@@ -1,0 +1,19 @@
+// the different modules that make up this emulator!
+pub mod apu;
+pub mod bess;
+pub mod bootroms;
+pub mod bus;
+pub mod cartridge;
+pub mod cpu;
+pub mod disasm;
+pub mod gamepad;
+pub mod joypad;
+pub mod ppu;
+pub mod printer;
+pub mod serial;
+pub(crate) mod snapshot;
+pub mod intro;
+pub mod sgb;
+pub mod timer;
+pub mod video;
+pub mod workboy;

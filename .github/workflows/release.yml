@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'release*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x64
+          - os: macos-15
+            name: macos-arm64
+          - os: macos-15-intel
+            name: macos-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install platform dependencies
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y pkg-config libgtk-3-dev libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev libv4l-dev nasm
+          else
+            brew update
+            brew install pkg-config nasm
+          fi
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Clear quarantine attribute (macOS)
+        if: ${{ runner.os == 'macOS' }}
+        run: xattr -cr target/release/accugb
+
+      - name: Get version
+        id: get_version
+        shell: bash
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: accugb-${{ steps.get_version.outputs.version }}-${{ matrix.name }}
+          path: target/release/accugb
+
+      - name: Ensure target is removable
+        if: always()
+        run: |
+          chmod -R a+w target/ 2>/dev/null || true
+          rm -rf target/ 2>/dev/null || true
+
+  release:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p pkg
+          for d in artifacts/accugb-*; do
+            name=$(basename "$d")
+            mkdir -p "pkg/$name"
+            cp -r "$d"/* "pkg/$name/"
+            chmod +x "pkg/$name/accugb"
+            cp -r bootroms "pkg/$name/" 2>/dev/null || true
+            cp README.md readme.txt PRIVACY.md THIRD_PARTY_LICENSES.md "pkg/$name/" 2>/dev/null || true
+            (cd pkg && zip -r "$name.zip" "$name")
+          done
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            pkg/*.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
