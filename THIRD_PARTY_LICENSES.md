@@ -11,7 +11,6 @@ Below is a list of the open-source libraries and components shipped or used in A
 | `eframe` | 0.35.0 | MIT OR Apache-2.0 | https://github.com/emilk/egui |
 | `gilrs` | 0.11.2 | Apache-2.0 / MIT | https://gitlab.com/gilrs-project/gilrs |
 | `image` | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
-| `minifb` | 0.29.0 | MIT OR Apache-2.0 | https://crates.io/crates/minifb |
 | `nokhwa` | 0.10.11 | MIT OR Apache-2.0 | https://crates.io/crates/nokhwa |
 | `rfd` | 0.18.0 | MIT | https://github.com/PolyMeilex/rfd |
 | `wgpu` | 29.0.4 | MIT OR Apache-2.0 | https://github.com/gfx-rs/wgpu |

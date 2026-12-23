@@ -177,20 +177,6 @@ fn civil_from_unix(secs: i64) -> BrokenDown {
     }
 }
 
-#[cfg(not(windows))]
-fn unix_from_civil(bd: &BrokenDown) -> i64 {
-    let year = bd.year_since_1900 as i64 + 1900;
-    let m = bd.mon as i64;
-    let y = if m <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + bd.mday as u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe as i64 - 719_468;
-    days * 86_400 + bd.hour as i64 * 3600 + bd.min as i64 * 60 + bd.sec as i64
-}
-
 impl Default for WorkBoy {
     fn default() -> Self {
         Self::new()

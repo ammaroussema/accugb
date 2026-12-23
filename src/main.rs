@@ -177,7 +177,6 @@ fn default_input_bindings() -> [[String; 8]; 4] {
     std::array::from_fn(|p| std::array::from_fn(|a| raw[p][a].to_owned()))
 }
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Write};
@@ -6631,7 +6630,7 @@ fn boot_held_now(bindings: &[String; 8]) -> Option<u8> {
 
 #[cfg(not(windows))]
 fn boot_held_now(key_snap: &Arc<[AtomicBool; 8]>) -> Option<u8> {
-    let s = std::array::from_fn(|i| key_snap[i].load(Ordering::Relaxed));
+    let s: [bool; 8] = std::array::from_fn(|i| key_snap[i].load(Ordering::Relaxed));
     let mut held: u8 = 0;
     if s[0] { held |= 0x10; }
     if s[1] { held |= 0x20; }
@@ -6847,8 +6846,8 @@ fn install_input_poller(
         let focused = Arc::clone(focused);
         let input_bindings = Arc::clone(_input_bindings);
         let gamepad_state = Arc::clone(gamepad_state);
-        let calls = Cell::new(0u64);
-        let cached = Cell::new([false; 8]);
+        let calls = std::cell::Cell::new(0u64);
+        let cached = std::cell::Cell::new([false; 8]);
         let resolved = std::cell::RefCell::new((
             std::array::from_fn(|_| String::new()),
             [(0u8, 0u8); 8],

@@ -17,7 +17,6 @@ nokhwa = "0.10"
 eframe = "0.35.0"
 gilrs = "0.11"
 image = { version = "0.25.10", default-features = false, features = ["png", "bmp", "jpeg"] }
-minifb = "0.29.0"
 rfd = "0.18.0"
 wgpu = { version = "29.0", default-features = false, features = ["std", "wgsl"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
