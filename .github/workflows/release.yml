@@ -16,8 +16,9 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-x64
-          - os: macos-latest
+          - os: macos-15-intel
             name: macos-arm64
+            target: aarch64-apple-darwin
           - os: macos-15-intel
             name: macos-x64
     runs-on: ${{ matrix.os }}
@@ -25,6 +26,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Install platform dependencies
         shell: bash
@@ -38,10 +41,15 @@ jobs:
           fi
 
       - name: Build
-        run: cargo build --release
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --target ${{ matrix.target }}
+          else
+            cargo build --release
+          fi
 
       - name: Clear quarantine attribute (macOS)
-        if: ${{ runner.os == 'macOS' }}
+        if: ${{ runner.os == 'macOS' && !matrix.target }}
         run: xattr -cr target/release/accugb
 
       - name: Get version
@@ -55,7 +63,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: accugb-${{ steps.get_version.outputs.version }}-${{ matrix.name }}
-          path: target/release/accugb
+          path: ${{ matrix.target && format('target/{0}/release/accugb', matrix.target) || 'target/release/accugb' }}
 
       - name: Ensure target is removable
         if: always()
