@@ -1,5 +1,6 @@
 // the different modules that make up this emulator!
 pub mod apu;
+pub mod avi;
 pub mod bess;
 pub mod bootroms;
 pub mod bus;
@@ -8,8 +9,12 @@ pub mod cpu;
 pub mod disasm;
 pub mod gamepad;
 pub mod joypad;
+pub mod movie;
 pub mod ppu;
 pub mod printer;
+pub mod ram_search;
+pub mod ram_watch;
+pub mod script;
 pub mod serial;
 pub(crate) mod snapshot;
 pub mod intro;

@@ -143,6 +143,8 @@ pub struct Ppu {
     oam_search_index: u8,
 
     mode_for_interrupt: i8,
+    debug_disable_bg: bool,
+    debug_disable_obj: bool,
     ly_for_comparison: i16,
     lyc_interrupt_line: bool,
     stat_lyc_bit: bool,
@@ -249,6 +251,8 @@ impl Ppu {
             current_line: 0,
             oam_search_index: 0,
             mode_for_interrupt: -1,
+            debug_disable_bg: false,
+            debug_disable_obj: false,
             ly_for_comparison: 0,
             lyc_interrupt_line: true,
             stat_lyc_bit: true,
@@ -490,6 +494,8 @@ impl Ppu {
         for &px in self.framebuffer_rgb.iter() {
             w.u16(px);
         }
+        w.bool(self.debug_disable_bg);
+        w.bool(self.debug_disable_obj);
     }
 
     pub fn restore_snapshot(&mut self, r: &mut crate::snapshot::Reader) -> Option<()> {
@@ -609,7 +615,21 @@ impl Ppu {
         for px in self.framebuffer_rgb.iter_mut() {
             *px = r.u16()?;
         }
+        self.debug_disable_bg = r.bool().unwrap_or(false);
+        self.debug_disable_obj = r.bool().unwrap_or(false);
         Some(())
+    }
+
+    pub fn set_debug_disable_bg(&mut self, v: bool) {
+        self.debug_disable_bg = v;
+    }
+
+    pub fn set_debug_disable_obj(&mut self, v: bool) {
+        self.debug_disable_obj = v;
+    }
+
+    pub fn debug_layers(&self) -> (bool, bool) {
+        (self.debug_disable_bg, self.debug_disable_obj)
     }
 
     pub fn opri(&self) -> u8 {
@@ -2342,7 +2362,7 @@ impl Ppu {
         let mut draw_oam = false;
         let oam_fifo_item = if self.oam_fifo.len() > 0 {
             let item = self.oam_fifo.pop().unwrap_or_default();
-            if item.color_id != 0 && (self.lcdc & 0x02 != 0) {
+            if item.color_id != 0 && (self.lcdc & 0x02 != 0) && !self.debug_disable_obj {
                 draw_oam = true;
                 bg_priority |= item.bg_priority;
             }
@@ -2377,6 +2397,9 @@ impl Ppu {
         }
 
         let mut bg_enabled = true;
+        if self.debug_disable_bg {
+            bg_enabled = false;
+        }
         if (self.lcdc & 0x01) == 0 {
             if self.cgb {
                 bg_priority = false;

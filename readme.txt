@@ -12,6 +12,7 @@ a hardware-accurate Game Boy / Game Boy Color emulator written in rust!
 - MBC1/2/3/5/6/7, MMM01, M161, HuC1, HuC3, EMS, Wisdom Tree, Tama5 and PocketCam support!
 - .gb, .gbc, .bin and .zip roms, battery-backed ram, MBC3 RTC (accurate or synced to system clock)
 - save states - internal bit-exact snapshots plus BESS import/export for cross-emulator exchange!
+- TAS tools - .acgb (text) and .acgbin (binary) movies with bulletproof savestates, frame advance (with skip-lag), slow motion/fast forward, rewind, autofire, auto-hold, macros, branches tree, input editor, chapters, subtitles, RAM Search/Watch, AVI/MP4 (FFmpeg) export, and a built-in Lua-subset scripting window! (see src/movie-format.md!)
 - serial link play over TCP/IP (host or join by ip:port)!
 - WorkBoy support - full serial protocol device with keyboard input and its rtc clock!
 - Game Boy Printer support - print jobs saved as images!
@@ -28,6 +29,7 @@ if you have feedback or ideas, feel free to send them through github!
 
 --- Changelog ---
 - release 1.0.0: initial release!!
+- release 1.0.1: revamped ui into seperate windows, added video filtering options and tas tools!
 
 --- Credits ---
 - [Oussema Ammar]: hello! this is me! i made the emulator :D
@@ -36,3 +38,4 @@ if you have feedback or ideas, feel free to send them through github!
 - [Gekkio]: mooneye test roms were the backbone of this emulator's accuracy testing!
 - [Blargg]: blargg's classic cpu/instruction timing tests!
 - [Matt Currie]: mealybug tearing tests for ppu accuracy!
+- [Jimmy Campbell]: creator of the Early GameBoy font used for the UI!

@@ -10,6 +10,29 @@ pub enum FrameBlend {
     Gbc,
     AutoLcd,
     Mgb,
+    DmgPanel,
+    Ghosting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LcdGrid {
+    Off,
+    Subtle,
+    Strong,
+    DmgMatrix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegerScale {
+    Auto,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bezel {
+    Off,
+    Minimal,
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,10 +253,27 @@ pub fn apply_blend(state: &mut Vec<f32>, ready: &mut bool, rgba: &mut [u8], mode
                 }
             }
         }
-        FrameBlend::Dmg | FrameBlend::Mgb | FrameBlend::Gbc => {
+        FrameBlend::Ghosting => {
+            for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+                let x = i % 160.max(1);
+                for c in 0..3 {
+                    let target = px[c] as f32;
+                    let prev = state[i * 3 + c];
+                    let (alpha, dir) = if target > prev { (0.30, 0.15) } else { (0.55, 0.35) };
+                    let mut out = prev + (target - prev) * alpha;
+                    if x > 0 {
+                        out = (out + state[(i - 1) * 3 + c] * dir) / (1.0 + dir);
+                    }
+                    state[i * 3 + c] = out;
+                    px[c] = out.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        FrameBlend::Dmg | FrameBlend::Mgb | FrameBlend::Gbc | FrameBlend::DmgPanel => {
             let (rise, fall) = match mode {
                 FrameBlend::Dmg => (0.32, 0.48),
                 FrameBlend::Mgb => (0.52, 0.66),
+                FrameBlend::DmgPanel => (0.16, 0.30),
                 _ => (0.72, 0.82),
             };
             for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
@@ -245,6 +285,28 @@ pub fn apply_blend(state: &mut Vec<f32>, ready: &mut bool, rgba: &mut [u8], mode
                     state[i * 3 + c] = out;
                     px[c] = out.round().clamp(0.0, 255.0) as u8;
                 }
+            }
+        }
+    }
+}
+
+pub fn apply_sharpen(rgba: &mut [u8], width: usize, height: usize, amount: f32) {
+    if amount <= 0.0 || width < 3 || height < 3 {
+        return;
+    }
+    let src: Vec<u8> = rgba.to_vec();
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let idx = (y * width + x) * 4;
+            for c in 0..3 {
+                let center = src[idx + c] as f32;
+                let neighbors = (src[idx - 4 + c] as f32
+                    + src[idx + 4 + c] as f32
+                    + src[idx - width * 4 + c] as f32
+                    + src[idx + width * 4 + c] as f32)
+                    / 4.0;
+                rgba[idx + c] =
+                    (center + (center - neighbors) * amount).round().clamp(0.0, 255.0) as u8;
             }
         }
     }

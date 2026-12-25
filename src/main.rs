@@ -1,4 +1,4 @@
-// the main entry point for the emulator!
+﻿// the main entry point for the emulator!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
@@ -194,7 +194,6 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Stream;
 use eframe::egui;
 
-const M_CYCLES_PER_FRAME: u64 = 17_556;
 const FRAME_DURATION: Duration = Duration::from_nanos(16_742_706);
 const MAX_CATCHUP_FRAMES: u32 = 4;
 const MENU_LABELS: [&str; 5] = ["FILE", "GB", "OPTIONS", "TOOLS", "HELP"];
@@ -319,21 +318,238 @@ fn frame_duration_for_clock(clock_hz: u64) -> Duration {
     }
 }
 
-// per frame stepping!
-fn step_frame(cpu: &mut Cpu, bus: &mut MemoryBus, serial_cursor: &mut usize) {
-    let start_m = bus.m_cycles();
-    while !bus.take_frame_ready()
-        && (bus.m_cycles() - start_m) < M_CYCLES_PER_FRAME * 4 / bus.cycles_per_m() as u64
-    {
-        cpu.step(bus);
+fn latch_frame_input_free(
+    bus: &mut MemoryBus,
+    movie: &mut Option<accugb::movie::Movie>,
+    movie_frame: &mut u64,
+    movie_read_only: bool,
+    autofire_bits: u8,
+    autofire_period: u32,
+    autohold_bits: u8,
+    extra_players: &[[bool; 8]; 3],
+    macro_byte: Option<u8>,
+) {
+    fn apply_transforms(
+        mut s: [bool; 8],
+        autofire_bits: u8,
+        autofire_period: u32,
+        autohold_bits: u8,
+        frame: u64,
+    ) -> [bool; 8] {
+        for i in 0..8 {
+            if autofire_bits & (1 << i) != 0 {
+                let period = autofire_period.max(1) as u64;
+                s[i] = s[i] && (frame % period) < (period + 1) / 2;
+            }
+            let _ = autohold_bits;
+        }
+        s
     }
+    let mut record: Option<u8> = None;
+    let power_cycle_now = movie_read_only
+        && movie
+            .as_ref()
+            .map(|mv| mv.is_power_cycle_at(*movie_frame))
+            .unwrap_or(false);
+    if power_cycle_now {
+        bus.power_cycle_preserving_ram();
+    }
+    let reset_now = movie_read_only
+        && movie
+            .as_ref()
+            .map(|mv| mv.is_reset_at(*movie_frame))
+            .unwrap_or(false);
+    if reset_now {
+        bus.replay_reset();
+    }
+    if movie_read_only {
+        if let Some(mv) = movie.as_ref() {
+            for byte in mv.input_at_frame(*movie_frame).into_iter() {
+                let _ = byte;
+            }
+            for (f, payload) in mv.peripheral_events() {
+                if f == *movie_frame {
+                    apply_peripheral_payload(bus, &payload);
+                }
+            }
+        }
+    }
+    if let Some(mv) = movie.as_mut() {
+        if movie_read_only {
+            match mv.input_at_frame(*movie_frame) {
+                Some(b) => bus.set_frame_input(byte_to_states(b)),
+                None => bus.begin_frame_input(),
+            }
+            let extra = mv.extra_input_at(*movie_frame);
+            for i in 0..3 {
+                bus.set_player_buttons(i + 1, byte_to_states(extra[i]));
+            }
+        } else {
+            let mut live = bus.sample_live_input();
+            live = apply_transforms(
+                live,
+                autofire_bits,
+                autofire_period,
+                autohold_bits,
+                *movie_frame,
+            );
+            for i in 0..8 {
+                if autohold_bits & (1 << i) != 0 {
+                    live[i] = true;
+                }
+            }
+            if let Some(mb) = macro_byte {
+                let ms = byte_to_states(mb);
+                for i in 0..8 {
+                    live[i] |= ms[i];
+                }
+            }
+            record = Some(states_to_byte(&live));
+            bus.set_frame_input(live);
+            let extra_bytes = [
+                states_to_byte(&extra_players[0]),
+                states_to_byte(&extra_players[1]),
+                states_to_byte(&extra_players[2]),
+            ];
+            mv.set_extra_input(*movie_frame, extra_bytes);
+            for i in 0..3 {
+                bus.set_player_buttons(i + 1, extra_players[i]);
+            }
+        }
+    } else {
+        let mut live = bus.sample_live_input();
+        if let Some(mb) = macro_byte {
+            let ms = byte_to_states(mb);
+            for i in 0..8 {
+                live[i] |= ms[i];
+            }
+            bus.set_frame_input(live);
+        } else {
+            bus.begin_frame_input();
+        }
+    }
+    if let (Some(b), Some(mv)) = (record, movie.as_mut()) {
+        mv.push_input(b);
+    }
+    *movie_frame += 1;
+    if record.is_some() {
+        let events = bus.drain_peripheral_events();
+        if !events.is_empty() {
+            if let Some(mv) = movie.as_mut() {
+                mv.push_peripheral(events);
+            }
+        }
+    }
+}
 
-    let serial = bus.serial_output();
-    if serial.len() > *serial_cursor {
-        let _ = io::stdout().write_all(&serial[*serial_cursor..]);
-        let _ = io::stdout().flush();
-        *serial_cursor = serial.len();
+fn movie_after_frame(
+    bus: &MemoryBus,
+    cpu: &Cpu,
+    movie: &mut Option<accugb::movie::Movie>,
+    movie_frame: u64,
+    movie_read_only: bool,
+    alert: &mut Option<String>,
+) {
+    let Some(mv) = movie.as_mut() else {
+        return;
+    };
+    let frame = movie_frame.wrapping_sub(1);
+    if bus.take_frame_lag() {
+        mv.record_lag(frame);
     }
+    if frame % accugb::movie::HASH_INTERVAL == 0 {
+        let h = bus.frame_state_hash(cpu);
+        if movie_read_only {
+            if let Some(expected) = mv.hash_at(frame) {
+                if expected != h {
+                    *alert = Some(format!(
+                        "Desync detected at frame {} (expected {:016x}, got {:016x}).",
+                        frame, expected, h
+                    ));
+                }
+            }
+        } else {
+            mv.record_hash(frame, h);
+        }
+    }
+}
+
+fn embed_movie(bytes: &[u8], movie_bytes: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 16);
+    out.extend_from_slice(b"AGSM");
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+    match movie_bytes {
+        Some(mb) => {
+            out.extend_from_slice(&(mb.len() as u32).to_le_bytes());
+            out.extend_from_slice(mb);
+        }
+        None => out.extend_from_slice(&0u32.to_le_bytes()),
+    }
+    out
+}
+
+fn extract_movie(bytes: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    if bytes.len() < 8 || &bytes[0..4] != b"AGSM" {
+        return Some((bytes.to_vec(), None));
+    }
+    let n = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if bytes.len() < 8 + n {
+        return None;
+    }
+    let state = bytes[8..8 + n].to_vec();
+    let rest = &bytes[8 + n..];
+    if rest.len() < 4 {
+        return Some((state, None));
+    }
+    let mlen = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+    if mlen == 0 || rest.len() < 4 + mlen {
+        return Some((state, None));
+    }
+    Some((state, Some(rest[4..4 + mlen].to_vec())))
+}
+
+fn apply_peripheral_payload(bus: &mut MemoryBus, payload: &[u8]) {
+    let mut pos = 0usize;
+    while pos + 5 <= payload.len() {
+        let kind = payload[pos];
+        let len = u32::from_le_bytes([
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+            payload[pos + 4],
+        ]) as usize;
+        pos += 5;
+        if pos + len > payload.len() {
+            break;
+        }
+        let data = &payload[pos..pos + len];
+        pos += len;
+        match kind {
+            1 => bus.link_push_rx(data),
+            3 => bus.set_camera_frame(data.to_vec()),
+            4 => {
+                if data.len() >= 1 {
+                    bus.workboy_set_key(data[0]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn byte_to_states(b: u8) -> [bool; 8] {
+    std::array::from_fn(|i| b & (1 << i) != 0)
+}
+
+fn states_to_byte(s: &[bool; 8]) -> u8 {
+    let mut b = 0u8;
+    for (i, &down) in s.iter().enumerate() {
+        if down {
+            b |= 1 << i;
+        }
+    }
+    b
 }
 
 fn requested_sample_rate(sample_rate: u64) -> Option<u64> {
@@ -841,6 +1057,10 @@ struct Settings {
     disable_sgb_colors: bool,
     sgb_border: bool,
     frame_blend: accugb::video::FrameBlend,
+    lcd_grid: accugb::video::LcdGrid,
+    sharpen_percent: u32,
+    integer_scale: accugb::video::IntegerScale,
+    bezel: accugb::video::Bezel,
     pixel_aspect: accugb::video::PixelAspect,
     gbc_lcd_colors: accugb::video::GbcLcdColors,
     borders: accugb::video::BorderSource,
@@ -849,6 +1069,11 @@ struct Settings {
     gb_colors_file: String,
     gbc_lut_file: String,
     speed_percent: u32,
+    autofire_bits: u8,
+    autofire_period: u32,
+    autohold_bits: u8,
+    skip_lag_frames: bool,
+    show_tas_hud: bool,
     debug_profile: bool,
     breakpoints: Vec<u16>,
     watchpoints: Vec<(u16, u16)>,
@@ -984,6 +1209,343 @@ struct CheatEntry {
 }
 
 #[derive(Clone)]
+struct TasMacro {
+    name: String,
+    sequence: Vec<u8>,
+}
+
+struct AviExportProgress {
+    done: u64,
+    finished: bool,
+    cancel: Arc<AtomicBool>,
+    message: String,
+}
+
+#[derive(Clone)]
+enum UpdateCheckState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        date: String,
+        url: String,
+    },
+    Error(String),
+}
+
+fn version_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let pa = parse(a);
+    let pb = parse(b);
+    let max_len = pa.len().max(pb.len());
+    for i in 0..max_len {
+        let va = pa.get(i).copied().unwrap_or(0);
+        let vb = pb.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn json_string_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let start = json.find(&needle)? + needle.len();
+    let rest = json.get(start..)?.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => out.push(other),
+            }
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn fetch_latest_release() -> Result<UpdateCheckState, String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "10",
+        "-H",
+        "User-Agent: AccuGB",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "https://api.github.com/repos/ammaroussema/accugb/releases/latest",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to run curl: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            "Could not reach GitHub releases.".to_owned()
+        } else {
+            msg.to_owned()
+        });
+    }
+    let body = String::from_utf8_lossy(&output.stdout);
+    let tag = json_string_field(&body, "tag_name")
+        .ok_or_else(|| "Invalid response from GitHub.".to_owned())?;
+    let raw_date = json_string_field(&body, "published_at").unwrap_or_default();
+    let date = raw_date.get(..10).unwrap_or(&raw_date).to_owned();
+    let url = json_string_field(&body, "html_url")
+        .unwrap_or_else(|| "https://github.com/ammaroussema/accugb/releases/latest".to_owned());
+    if version_compare(&tag, env!("CARGO_PKG_VERSION")) == std::cmp::Ordering::Greater {
+        Ok(UpdateCheckState::Available {
+            version: tag,
+            date,
+            url,
+        })
+    } else {
+        Ok(UpdateCheckState::UpToDate)
+    }
+}
+
+fn spawn_update_check(state: Arc<Mutex<UpdateCheckState>>) {
+    if let Ok(mut s) = state.lock() {
+        if matches!(*s, UpdateCheckState::Checking) {
+            return;
+        }
+        *s = UpdateCheckState::Checking;
+    }
+    std::thread::spawn(move || {
+        let next = match fetch_latest_release() {
+            Ok(s) => s,
+            Err(e) => UpdateCheckState::Error(e),
+        };
+        if let Ok(mut s) = state.lock() {
+            *s = next;
+        }
+    });
+}
+
+fn format_macro_sequence(seq: &[u8]) -> String {
+    let names = ["R", "L", "U", "D", "A", "B", "S", "T"];
+    seq.iter()
+        .map(|&b| {
+            let mut parts = Vec::new();
+            for (i, n) in names.iter().enumerate() {
+                if b & (1 << i) != 0 {
+                    parts.push(*n);
+                }
+            }
+            if parts.is_empty() {
+                ".".to_owned()
+            } else {
+                parts.join("+")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn macros_path() -> PathBuf {
+    settings_path().with_file_name("tas_macros.txt")
+}
+
+fn load_tas_macros() -> Vec<TasMacro> {
+    let Ok(text) = fs::read_to_string(macros_path()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((name, seq_str)) = line.split_once('\t') else {
+            continue;
+        };
+        let sequence = parse_macro_sequence(seq_str);
+        if !sequence.is_empty() {
+            out.push(TasMacro {
+                name: name.to_owned(),
+                sequence,
+            });
+        }
+    }
+    out
+}
+
+fn save_tas_macros(macros: &[TasMacro]) {
+    let mut out = String::new();
+    for m in macros {
+        let clean_name = m.name.replace('\t', " ").replace('\n', " ");
+        out.push_str(&format!("{}\t{}\n", clean_name, format_macro_sequence(&m.sequence)));
+    }
+    let _ = fs::write(macros_path(), out);
+}
+
+fn branches_path(rom_path: &std::path::Path, savestates_directory: &str) -> PathBuf {
+    if savestates_directory.is_empty() {
+        let mut os = rom_path.as_os_str().to_owned();
+        os.push(".branches");
+        PathBuf::from(os)
+    } else {
+        PathBuf::from(savestates_directory).join(format!(
+            "{}.branches",
+            rom_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ))
+    }
+}
+
+fn save_tas_branches(
+    path: &std::path::Path,
+    branches: &[TasBranch],
+    active: Option<usize>,
+    next_id: usize,
+) {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"AGBR");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(next_id as u64).to_le_bytes());
+    out.extend_from_slice(&(active.map_or(0u64, |id| id as u64 + 1)).to_le_bytes());
+    out.extend_from_slice(&(branches.len() as u32).to_le_bytes());
+    for b in branches {
+        out.extend_from_slice(&(b.id as u64).to_le_bytes());
+        out.extend_from_slice(&(b.parent.map_or(0u64, |pid| pid as u64 + 1)).to_le_bytes());
+        out.extend_from_slice(&b.frame.to_le_bytes());
+        out.extend_from_slice(&b.rerecords.to_le_bytes());
+        out.extend_from_slice(&(b.name.len() as u32).to_le_bytes());
+        out.extend_from_slice(b.name.as_bytes());
+        out.extend_from_slice(&(b.snapshot_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&b.snapshot_bytes);
+        let mv_bytes = b.movie.to_bytes();
+        out.extend_from_slice(&(mv_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mv_bytes);
+    }
+    let _ = fs::write(path, out);
+}
+
+fn load_tas_branches(path: &std::path::Path) -> Option<(Vec<TasBranch>, Option<usize>, usize)> {
+    let data = fs::read(path).ok()?;
+    let mut pos = 0usize;
+    let rd = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let s = data.get(*pos..end)?;
+        *pos = end;
+        Some(s)
+    };
+    if rd(&mut pos, 4)? != b"AGBR" {
+        return None;
+    }
+    let r32 = |pos: &mut usize| -> Option<u32> {
+        let b = rd(pos, 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let r64 = |pos: &mut usize| -> Option<u64> {
+        let b = rd(pos, 8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    };
+    if r32(&mut pos)? != 1 {
+        return None;
+    }
+    let next_id = r64(&mut pos)? as usize;
+    let active_raw = r64(&mut pos)?;
+    let active = if active_raw == 0 {
+        None
+    } else {
+        Some((active_raw - 1) as usize)
+    };
+    let count = r32(&mut pos)? as usize;
+    let mut branches = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = r64(&mut pos)? as usize;
+        let parent_raw = r64(&mut pos)?;
+        let parent = if parent_raw == 0 {
+            None
+        } else {
+            Some((parent_raw - 1) as usize)
+        };
+        let frame = r64(&mut pos)?;
+        let rerecords = r64(&mut pos)?;
+        let nlen = r32(&mut pos)? as usize;
+        let name = String::from_utf8(rd(&mut pos, nlen)?.to_vec()).ok()?;
+        let slen = r32(&mut pos)? as usize;
+        let snapshot_bytes = rd(&mut pos, slen)?.to_vec();
+        let mlen = r32(&mut pos)? as usize;
+        let movie = accugb::movie::Movie::from_bytes(rd(&mut pos, mlen)?)?;
+        branches.push(TasBranch {
+            id,
+            parent,
+            name,
+            frame,
+            rerecords,
+            snapshot_bytes,
+            movie,
+        });
+    }
+    Some((branches, active, next_id.max(1)))
+}
+
+#[derive(Clone)]
+struct TasBranch {
+    id: usize,
+    parent: Option<usize>,
+    name: String,
+    frame: u64,
+    rerecords: u64,
+    snapshot_bytes: Vec<u8>,
+    movie: accugb::movie::Movie,
+}
+
+fn parse_macro_sequence(text: &str) -> Vec<u8> {
+    let mut seq = Vec::new();
+    for tok in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let mut b = 0u8;
+        for part in tok.split('+').map(str::trim) {
+            match part.to_ascii_uppercase().as_str() {
+                "R" | "RIGHT" => b |= 1 << 0,
+                "L" | "LEFT" => b |= 1 << 1,
+                "U" | "UP" => b |= 1 << 2,
+                "D" | "DOWN" => b |= 1 << 3,
+                "A" => b |= 1 << 4,
+                "B" => b |= 1 << 5,
+                "S" | "SEL" | "SELECT" => b |= 1 << 6,
+                "T" | "STA" | "START" => b |= 1 << 7,
+                _ => {}
+            }
+        }
+        seq.push(b);
+    }
+    seq
+}
+
+#[derive(Clone)]
 struct DebugSearchResult {
     label: String,
     code: String,
@@ -1061,11 +1623,9 @@ struct HotkeyStep {
 
 type HotkeyBinding = Vec<HotkeyStep>;
 
-const SPEED_PRESETS: [u32; 15] = [
-    10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90, 100, 150, 200, 300,
-];
+const SPEED_PRESETS: [u32; 11] = [3, 6, 12, 25, 50, 100, 150, 200, 250, 300, 400];
 
-const HOTKEY_IDS: [&str; 19] = [
+const HOTKEY_IDS: [&str; 21] = [
     "open",
     "close",
     "recent",
@@ -1085,6 +1645,8 @@ const HOTKEY_IDS: [&str; 19] = [
     "fullscreen",
     "frame_advance",
     "speed_cycle",
+    "frame_advance_skip_lag",
+    "fast_forward",
 ];
 
 fn is_grouped_hotkey(action: usize) -> bool {
@@ -1216,7 +1778,9 @@ fn hotkey_label(idx: usize) -> String {
         15 => "FPS Position:".to_owned(),
         16 => "Fullscreen:".to_owned(),
         17 => "Frame Advance:".to_owned(),
-        _ => "Speed:".to_owned(),
+        18 => "Speed:".to_owned(),
+        19 => "Frame Advance (skip lag):".to_owned(),
+        _ => "Fast Forward (hold):".to_owned(),
     }
 }
 
@@ -1257,6 +1821,10 @@ impl Default for Settings {
             disable_sgb_colors: false,
             sgb_border: true,
             frame_blend: accugb::video::FrameBlend::Off,
+            lcd_grid: accugb::video::LcdGrid::Off,
+            sharpen_percent: 0,
+            integer_scale: accugb::video::IntegerScale::Auto,
+            bezel: accugb::video::Bezel::Off,
             pixel_aspect: accugb::video::PixelAspect::Ratio1To1,
             gbc_lcd_colors: accugb::video::GbcLcdColors::Uncorrected,
             borders: accugb::video::BorderSource::BuiltIn,
@@ -1265,6 +1833,11 @@ impl Default for Settings {
             gb_colors_file: String::new(),
             gbc_lut_file: String::new(),
             speed_percent: 100,
+            autofire_bits: 0,
+            autofire_period: 2,
+            autohold_bits: 0,
+            skip_lag_frames: false,
+            show_tas_hud: true,
             debug_profile: false,
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
@@ -1318,11 +1891,14 @@ struct App {
     recent_roms: Vec<PathBuf>,
     save_states: HashMap<PathBuf, SaveStates>,
     undo_snapshot: Option<(PathBuf, Emulation)>,
+    undo_save: Option<(PathBuf, Option<usize>, Option<Emulation>, Option<Vec<u8>>)>,
     paused: bool,
     show_updates_window: bool,
     show_about_window: bool,
     center_updates_window: bool,
     center_about_window: bool,
+    update_check_state: Arc<Mutex<UpdateCheckState>>,
+    update_check_auto_popup: bool,
     show_general_window: bool,
     show_directories_window: bool,
     show_input_window: bool,
@@ -1345,6 +1921,12 @@ struct App {
     disasm_addr_text: String,
     show_ppu_window: bool,
     center_ppu_window: bool,
+    show_ram_search_window: bool,
+    center_ram_search_window: bool,
+    show_ram_watch_window: bool,
+    center_ram_watch_window: bool,
+    ram_search: accugb::ram_search::RamSearchState,
+    ram_watch: accugb::ram_watch::RamWatchState,
     ppu_viewer_mode: u8,
     ppu_tilemap: u8,
     ppu_texture: Option<egui::TextureHandle>,
@@ -1386,6 +1968,32 @@ struct App {
     link_status: std::sync::Arc<std::sync::Mutex<String>>,
     camera_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     camera_image_cache: Option<(String, Vec<u8>)>,
+    movie: Option<accugb::movie::Movie>,
+    movie_path: Option<PathBuf>,
+    movie_read_only: bool,
+    movie_frame: u64,
+    movie_alert: Option<String>,
+    show_tas_window: bool,
+    center_tas_window: bool,
+    tas_tab: u8,
+    movie_author_text: String,
+    movie_chapter_text: String,
+    movie_sub_start_text: String,
+    movie_sub_end_text: String,
+    movie_sub_text: String,
+    extra_players_state: [[bool; 8]; 3],
+    tas_macros: Vec<TasMacro>,
+    macro_name_text: String,
+    macro_seq_text: String,
+    macro_playing: Option<(usize, usize)>,
+    tas_branches: Vec<TasBranch>,
+    active_branch: Option<usize>,
+    next_branch_id: usize,
+    branch_name_text: String,
+    tas_script: accugb::script::TasScriptState,
+    show_script_window: bool,
+    center_script_window: bool,
+    avi_export_state: Option<Arc<Mutex<AviExportProgress>>>,
     icon_texture: Option<egui::TextureHandle>,
     icon_size: egui::Vec2,
     console_setting: ConsoleKind,
@@ -1488,9 +2096,15 @@ impl App {
         let frame_duration = frame_duration_for_clock(bus.clock_hz());
         self.drain_audio_queue();
         self.emu = Some(Emulation { cpu, bus });
+        self.movie = None;
+        self.movie_path = None;
+        self.movie_frame = 0;
+        self.movie_read_only = true;
+        self.movie_alert = None;
         self.frame_duration = frame_duration;
         self.rom_path = Some(rom_path.clone());
         self.undo_snapshot = None;
+        self.undo_save = None;
         self.sav_path = sav_path;
         self.window_title = window_title_for(Some(&rom_path));
         (self.disp_w, self.disp_h) = display_size(sgb_mode, self.settings.sgb_border);
@@ -1513,6 +2127,17 @@ impl App {
         self.recent_roms.truncate(10);
         save_recent_roms(&self.recent_roms);
         self.cheats_path = Some(rom_path.with_extension("cheats"));
+        if let Some((branches, active, next_id)) =
+            load_tas_branches(&branches_path(&rom_path, &self.settings.savestates_directory))
+        {
+            self.tas_branches = branches;
+            self.active_branch = active;
+            self.next_branch_id = next_id;
+        } else {
+            self.tas_branches.clear();
+            self.active_branch = None;
+            self.next_branch_id = 1;
+        }
         let loaded_cheats = match &self.cheats_path {
             Some(path) => load_cheat_file(path),
             None => Vec::new(),
@@ -1542,6 +2167,10 @@ impl App {
         }
         self.rom_path = None;
         self.undo_snapshot = None;
+        self.undo_save = None;
+        self.movie = None;
+        self.movie_path = None;
+        self.movie_frame = 0;
         self.cheats.clear();
         self.cheats_path = None;
         self.gg_installed.clear();
@@ -1591,6 +2220,7 @@ impl App {
         let (disp_w, disp_h) = display_size(snapshot.bus.is_sgb(), self.settings.sgb_border);
         let sgb_mode = snapshot.bus.is_sgb();
         self.emu = Some(snapshot);
+        self.movie_on_snapshot_load();
         self.rewind_states.clear();
         self.rewind_last_presented = self.presented_frames;
         self.frame_duration = frame_duration;
@@ -1615,10 +2245,14 @@ impl App {
         let (Some(path), Some(snapshot)) = (self.rom_path.clone(), self.emu.clone()) else {
             return;
         };
-        self.save_states
-            .entry(path)
-            .or_insert_with(SaveStates::new)
-            .quick = Some(snapshot);
+        let states = self
+            .save_states
+            .entry(path.clone())
+            .or_insert_with(SaveStates::new);
+        if let Some(prev) = states.quick.clone() {
+            self.undo_save = Some((path, None, Some(prev), None));
+        }
+        states.quick = Some(snapshot);
     }
 
     fn quick_load(&mut self) {
@@ -1643,8 +2277,15 @@ impl App {
         let (Some(path), Some(snapshot)) = (self.rom_path.clone(), self.emu.clone()) else {
             return;
         };
-        let bytes = snapshot.bus.snapshot_bytes(&snapshot.cpu);
+        let raw = snapshot.bus.snapshot_bytes(&snapshot.cpu);
+        let movie_bytes = self.movie.as_ref().map(|m| m.to_bytes());
+        let bytes = embed_movie(&raw, movie_bytes.as_deref());
+        let prev_bytes = fs::read(slot_path(&path, index, &self.settings.savestates_directory)).ok();
         let states = self.save_states.entry(path.clone()).or_insert_with(SaveStates::new);
+        let prev_slot = states.slots.get(index).cloned().flatten();
+        if prev_slot.is_some() || prev_bytes.is_some() {
+            self.undo_save = Some((path.clone(), Some(index), prev_slot, prev_bytes));
+        }
         if let Some(slot) = states.slots.get_mut(index) {
             *slot = Some(snapshot);
         }
@@ -1672,8 +2313,19 @@ impl App {
                     return;
                 };
                 let mut candidate = current.clone();
-                if !candidate.bus.restore_snapshot_bytes(&mut candidate.cpu, &bytes) {
+                let (state_bytes, embedded) = match extract_movie(&bytes) {
+                    Some(pair) => pair,
+                    None => return,
+                };
+                if !candidate.bus.restore_snapshot_bytes(&mut candidate.cpu, &state_bytes) {
                     return;
+                }
+                if let Some(mb) = embedded {
+                    if let Some(mv) = accugb::movie::Movie::from_bytes(&mb) {
+                        self.movie = Some(mv);
+                        self.movie_frame = self.movie.as_ref().unwrap().total_frames();
+                        self.movie_read_only = false;
+                    }
                 }
                 candidate
             }
@@ -1718,6 +2370,578 @@ impl App {
         }
         self.undo_snapshot = Some((path, current));
         self.restore_snapshot(snapshot);
+    }
+
+    fn undo_last_save(&mut self) {
+        let Some(path) = self.rom_path.clone() else {
+            return;
+        };
+        let Some((undo_path, slot_idx, prev_slot, prev_bytes)) = self.undo_save.take() else {
+            return;
+        };
+        if undo_path != path {
+            self.undo_save = Some((undo_path, slot_idx, prev_slot, prev_bytes));
+            return;
+        }
+        let states = self
+            .save_states
+            .entry(path.clone())
+            .or_insert_with(SaveStates::new);
+        match slot_idx {
+            None => {
+                let current_quick = states.quick.take();
+                states.quick = prev_slot;
+                if let Some(curr) = current_quick {
+                    self.undo_save = Some((path, None, Some(curr), None));
+                }
+            }
+            Some(index) => {
+                let spath = slot_path(&path, index, &self.settings.savestates_directory);
+                let current_bytes = fs::read(&spath).ok();
+                let current_slot = states.slots.get(index).cloned().flatten();
+                if let Some(slot) = states.slots.get_mut(index) {
+                    *slot = prev_slot;
+                }
+                if let Some(bytes) = prev_bytes {
+                    save_slot_file(&path, index, &bytes, &self.settings.savestates_directory);
+                } else {
+                    let _ = fs::remove_file(&spath);
+                }
+                if current_slot.is_some() || current_bytes.is_some() {
+                    self.undo_save = Some((path, Some(index), current_slot, current_bytes));
+                }
+            }
+        }
+    }
+
+    fn current_sync_block(&self) -> accugb::movie::SyncBlock {
+        let console_kind = match self.console_setting {
+            ConsoleKind::Auto => 0,
+            ConsoleKind::Dmg => 1,
+            ConsoleKind::Sgb => 2,
+            ConsoleKind::Cgb => 3,
+            ConsoleKind::Agb => 4,
+        };
+        let revision = match self.revision_setting {
+            RevisionKind::Dmg0 => 0,
+            RevisionKind::Dmg => 1,
+            RevisionKind::Mgb => 2,
+            RevisionKind::SgbNtsc => 3,
+            RevisionKind::SgbPal => 4,
+            RevisionKind::Sgb2 => 5,
+            RevisionKind::Cgb0 => 6,
+            RevisionKind::CgbA => 7,
+            RevisionKind::CgbB => 8,
+            RevisionKind::Cgb => 9,
+            RevisionKind::CgbD => 10,
+            RevisionKind::CgbE => 11,
+            RevisionKind::Agb0 => 12,
+            RevisionKind::Agb => 13,
+        };
+        let boot_mode = match self.settings.boot {
+            BootMode::BuiltIn => 0,
+            BootMode::BootRom => 1,
+            BootMode::Custom => 2,
+        };
+        let rtc_mode = match self.settings.rtc {
+            RtcMode::Accurate => 0,
+            RtcMode::SyncToSystemClock => 1,
+        };
+        accugb::movie::SyncBlock {
+            console_kind,
+            revision,
+            boot_mode,
+            enable_intro: self.settings.enable_intro,
+            rtc_mode,
+            rtc_seed: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            allow_opposites: self.settings.allow_opposites,
+            mouse_tilt: self.settings.mouse_tilt,
+            sgb_border: self.settings.sgb_border,
+            disable_sgb_colors: self.settings.disable_sgb_colors,
+        }
+    }
+
+    fn movie_start_record(&mut self) {
+        let Some(emu) = &self.emu else {
+            self.movie_alert = Some("No ROM loaded.".to_string());
+            return;
+        };
+        if emu.bus.workboy_enabled() {
+            self.movie_alert = Some("Stop the WorkBoy before recording a movie.".to_string());
+            return;
+        }
+        if self.settings.camera_source == CameraSource::Webcam {
+            self.movie_alert = Some("Webcam camera source is nondeterministic; use Synthetic or Image.".to_string());
+            return;
+        }
+        let rtc_warning = if self.settings.rtc == RtcMode::SyncToSystemClock {
+            Some("RTC is set to Sync to System Clock (nondeterministic). Recording will store a seed, but playback may desync.".to_string())
+        } else {
+            None
+        };
+        let rom = emu.bus.debug_rom().to_vec();
+        let sync = self.current_sync_block();
+        if let Some(rom_path) = self.rom_path.clone() {
+            self.load_rom_path(rom_path);
+        }
+        self.movie = Some(accugb::movie::Movie::new(
+            sync,
+            accugb::movie::crc32(&rom),
+            rom.len() as u32,
+            env!("CARGO_PKG_VERSION").to_string(),
+        ));
+        self.movie_frame = 0;
+        self.movie_read_only = false;
+        self.movie_path = None;
+        self.movie_alert = rtc_warning;
+        self.paused = false;
+    }
+
+    fn movie_stop(&mut self) {
+        self.movie = None;
+        self.movie_path = None;
+        self.movie_frame = 0;
+    }
+
+    fn movie_save(&mut self) {
+        let Some(path) = self.movie_path.clone() else {
+            self.movie_alert = Some("Use Save As from the TAS window (no path set).".to_string());
+            return;
+        };
+        self.movie_write_to(&path);
+    }
+
+    fn movie_save_as(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save Movie")
+            .add_filter("AccuGB Text Movie", &["acgb"])
+            .add_filter("AccuGB Binary Movie", &["acgbin"])
+            .save_file()
+        else {
+            return;
+        };
+        self.movie_path = Some(path.clone());
+        self.movie_write_to(&path);
+    }
+
+    fn movie_write_to(&mut self, path: &std::path::Path) {
+        let Some(mv) = &mut self.movie else {
+            return;
+        };
+        mv.rerecords += 1;
+        mv.author = self.movie_author_text.clone();
+        let is_bin = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case("acgbin"));
+        let payload = if is_bin {
+            mv.to_bytes()
+        } else {
+            mv.to_text().into_bytes()
+        };
+        if let Err(e) = fs::write(path, payload) {
+            self.movie_alert = Some(format!("Failed to save movie: {}", e));
+        } else {
+            self.movie_alert = Some(format!("Saved movie ({} frames).", mv.total_frames()));
+        }
+    }
+
+    fn movie_open(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Open Movie")
+            .add_filter("AccuGB Movie", &["acgb", "acgbin"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok(data) = fs::read(&path) else {
+            self.movie_alert = Some("Failed to read movie file.".to_string());
+            return;
+        };
+        let Some(mv) = accugb::movie::Movie::from_bytes(&data) else {
+            self.movie_alert = Some("Not a valid .acgb or .acgbin movie.".to_string());
+            return;
+        };
+        let mut warnings = Vec::new();
+        if let Some(emu) = &self.emu {
+            let rom = emu.bus.debug_rom().to_vec();
+            if accugb::movie::crc32(&rom) != mv.rom_crc32 {
+                warnings.push("ROM checksum mismatch â€” this ROM may not be the one the movie was recorded with.".to_string());
+            }
+        }
+        let cur = self.current_sync_block();
+        if cur.console_kind != mv.sync.console_kind
+            || cur.revision != mv.sync.revision
+            || cur.boot_mode != mv.sync.boot_mode
+            || cur.enable_intro != mv.sync.enable_intro
+            || cur.allow_opposites != mv.sync.allow_opposites
+        {
+            warnings.push("Emulation settings differ from the movie's sync block; playback may desync.".to_string());
+        }
+        if mv.sync.rtc_mode == 1 {
+            warnings.push("Movie was recorded with Sync-to-System RTC; playback may desync.".to_string());
+        }
+        if let Some(rom_path) = self.rom_path.clone() {
+            self.load_rom_path(rom_path);
+        }
+        self.movie = Some(mv);
+        self.movie_path = Some(path);
+        self.movie_frame = 0;
+        self.movie_read_only = true;
+        self.paused = false;
+        self.movie_alert = Some(if warnings.is_empty() {
+            format!("Movie loaded ({} frames).", self.movie.as_ref().unwrap().total_frames())
+        } else {
+            warnings.join(" ")
+        });
+    }
+
+    fn movie_reset(&mut self) {
+        let Some(path) = self.rom_path.clone() else {
+            return;
+        };
+        let recording = self.movie.is_some() && !self.movie_read_only;
+        if recording {
+            if let Some(mv) = &mut self.movie {
+                mv.push_reset();
+            }
+        }
+        let saved_movie = self.movie.clone();
+        let saved_movie_path = self.movie_path.clone();
+        let saved_movie_frame = self.movie_frame;
+        let saved_read_only = self.movie_read_only;
+        if !self.load_rom_path(path) {
+            return;
+        }
+        if recording {
+            self.movie = saved_movie;
+            self.movie_path = saved_movie_path;
+            self.movie_frame = saved_movie_frame;
+            self.movie_read_only = saved_read_only;
+            self.movie_alert = Some(format!("Recorded reset at frame {}.", saved_movie_frame));
+        }
+    }
+
+    fn movie_power_cycle(&mut self) {
+        let Some(path) = self.rom_path.clone() else {
+            return;
+        };
+        let recording = self.movie.is_some() && !self.movie_read_only;
+        let saved_ram = self.emu.as_ref().map(|e| e.bus.cartridge_save_data());
+        if recording {
+            if let Some(mv) = &mut self.movie {
+                mv.push_power_cycle();
+            }
+        }
+        let saved_movie = self.movie.clone();
+        let saved_movie_path = self.movie_path.clone();
+        let saved_movie_frame = self.movie_frame;
+        let saved_read_only = self.movie_read_only;
+        if self.settings.autosave_sram {
+            if let Some(emu) = &mut self.emu {
+                save_battery_ram(&self.sav_path, &mut emu.bus);
+            }
+        }
+        if !self.load_rom_path(path) {
+            return;
+        }
+        if let Some(ram) = saved_ram {
+            if let Some(emu) = &mut self.emu {
+                emu.bus.load_cartridge_save_data(&ram);
+            }
+        }
+        if recording {
+            self.movie = saved_movie;
+            self.movie_path = saved_movie_path;
+            self.movie_frame = saved_movie_frame;
+            self.movie_read_only = saved_read_only;
+            self.movie_alert = Some(format!(
+                "Recorded power cycle at frame {}.",
+                saved_movie_frame
+            ));
+        }
+    }
+
+    fn render_emu_frame_rgb24(&self) -> Vec<u8> {
+        let Some(emu) = &self.emu else {
+            return vec![0; SCREEN_WIDTH * SCREEN_HEIGHT * 3];
+        };
+        let mut out = Vec::with_capacity(SCREEN_WIDTH * SCREEN_HEIGHT * 3);
+        if emu.bus.is_cgb() || emu.bus.is_compat() {
+            for &px in emu.bus.framebuffer_rgb().iter() {
+                let c = accugb::video::correct_rgb555(
+                    px,
+                    self.settings.gbc_lcd_colors,
+                    self.gbc_lut.as_deref(),
+                );
+                out.extend_from_slice(&c);
+            }
+        } else {
+            for &shade in emu.bus.framebuffer().iter() {
+                let c = self.gb_palette[(shade & 0x03) as usize];
+                out.push((c >> 16) as u8);
+                out.push((c >> 8) as u8);
+                out.push(c as u8);
+            }
+        }
+        out
+    }
+
+    fn movie_export_frames(&mut self) {
+        let Some(mv) = self.movie.clone() else {
+            return;
+        };
+        if let Some(path) = self.rom_path.clone() {
+            self.load_rom_path(path);
+        }
+        self.movie = Some(mv.clone());
+        self.movie_read_only = true;
+        self.movie_frame = 0;
+        self.paused = false;
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("Export Frames To Folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        let mut exported = 0u64;
+        for frame in 0..mv.total_frames() {
+            let Some(b) = mv.input_at_frame(frame) else {
+                continue;
+            };
+            let Some(emu) = &mut self.emu else {
+                return;
+            };
+            if mv.is_power_cycle_at(frame) {
+                emu.bus.power_cycle_preserving_ram();
+            }
+            if mv.is_reset_at(frame) {
+                emu.bus.replay_reset();
+            }
+            emu.bus.set_frame_input(byte_to_states(b));
+            let start = emu.bus.m_cycles();
+            while !emu.bus.take_frame_ready() && emu.bus.m_cycles() - start < 300_000 {
+                emu.cpu.step(&mut emu.bus);
+            }
+            let _ = emu.bus.take_audio_samples();
+            let rgb = self.render_emu_frame_rgb24();
+            if let Some(img) =
+                image::RgbImage::from_raw(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32, rgb)
+            {
+                let out = dir.join(format!("frame_{:06}.png", frame));
+                if img.save(&out).is_ok() {
+                    exported += 1;
+                }
+            }
+        }
+        self.movie_alert = Some(format!("Exported {} frames to {}.", exported, dir.display()));
+        self.video_dirty = true;
+    }
+
+    fn movie_export_avi(&mut self, use_ffmpeg: bool) {
+        if self.avi_export_state.is_some() {
+            self.movie_alert = Some("Video export already in progress.".to_owned());
+            return;
+        }
+        let Some(mv) = self.movie.clone() else {
+            return;
+        };
+        let out_path = if use_ffmpeg {
+            rfd::FileDialog::new()
+                .set_title("Export MP4 (FFmpeg)")
+                .add_filter("MP4 Video", &["mp4"])
+                .save_file()
+        } else {
+            rfd::FileDialog::new()
+                .set_title("Export AVI")
+                .add_filter("AVI Video", &["avi"])
+                .save_file()
+        };
+        let Some(out_path) = out_path else {
+            return;
+        };
+        if let Some(path) = self.rom_path.clone() {
+            self.load_rom_path(path);
+        }
+        let Some(mut worker_emu) = self.emu.clone() else {
+            return;
+        };
+        self.movie = Some(mv.clone());
+        self.movie_read_only = true;
+        self.movie_frame = 0;
+        let sample_rate = self
+            .audio
+            .as_ref()
+            .map(|(_, _, r)| *r as u32)
+            .unwrap_or(44_100);
+        let gb_palette = self.gb_palette;
+        let gbc_lcd_colors = self.settings.gbc_lcd_colors;
+        let gbc_lut = self.gbc_lut.clone();
+        let total = mv.total_frames();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let label = if use_ffmpeg { "MP4" } else { "AVI" };
+        let progress = Arc::new(Mutex::new(AviExportProgress {
+            done: 0,
+            finished: false,
+            cancel: Arc::clone(&cancel),
+            message: format!("Exporting {}: 0 / {}...", label, total),
+        }));
+        self.avi_export_state = Some(Arc::clone(&progress));
+        self.movie_alert = Some(format!("Exporting {}: 0 / {}...", label, total));
+        let avi_path = if use_ffmpeg {
+            out_path.with_extension("tmp.avi")
+        } else {
+            out_path.clone()
+        };
+        std::thread::spawn(move || {
+            worker_emu.bus.set_apu_sample_rate(sample_rate as u64);
+            let _ = worker_emu.bus.take_audio_samples();
+            let mut avi = match accugb::avi::AviWriter::create(
+                &avi_path,
+                SCREEN_WIDTH as u32,
+                SCREEN_HEIGHT as u32,
+                4_194_304,
+                70_224,
+                sample_rate,
+            ) {
+                Ok(w) => w,
+                Err(_) => {
+                    if let Ok(mut p) = progress.lock() {
+                        p.finished = true;
+                        p.message = format!("Failed to create {}.", avi_path.display());
+                    }
+                    return;
+                }
+            };
+            let mut exported = 0u64;
+            for frame in 0..total {
+                if cancel.load(Ordering::Relaxed) {
+                    drop(avi);
+                    let _ = fs::remove_file(&avi_path);
+                    if let Ok(mut p) = progress.lock() {
+                        p.done = exported;
+                        p.finished = true;
+                        p.message = format!("{} export cancelled.", label);
+                    }
+                    return;
+                }
+                let Some(b) = mv.input_at_frame(frame) else {
+                    continue;
+                };
+                if mv.is_power_cycle_at(frame) {
+                    worker_emu.bus.power_cycle_preserving_ram();
+                }
+                if mv.is_reset_at(frame) {
+                    worker_emu.bus.replay_reset();
+                }
+                worker_emu.bus.set_frame_input(byte_to_states(b));
+                let start = worker_emu.bus.m_cycles();
+                while !worker_emu.bus.take_frame_ready()
+                    && worker_emu.bus.m_cycles() - start < 300_000
+                {
+                    worker_emu.cpu.step(&mut worker_emu.bus);
+                }
+                let samples = worker_emu.bus.take_audio_samples();
+                let mut rgb = Vec::with_capacity(SCREEN_WIDTH * SCREEN_HEIGHT * 3);
+                if worker_emu.bus.is_cgb() || worker_emu.bus.is_compat() {
+                    for &px in worker_emu.bus.framebuffer_rgb().iter() {
+                        let c = accugb::video::correct_rgb555(
+                            px,
+                            gbc_lcd_colors,
+                            gbc_lut.as_deref(),
+                        );
+                        rgb.extend_from_slice(&c);
+                    }
+                } else {
+                    for &shade in worker_emu.bus.framebuffer().iter() {
+                        let c = gb_palette[(shade & 0x03) as usize];
+                        rgb.push((c >> 16) as u8);
+                        rgb.push((c >> 8) as u8);
+                        rgb.push(c as u8);
+                    }
+                }
+                if avi.write_video_frame(&rgb).is_err() || avi.write_audio_samples(&samples).is_err()
+                {
+                    if let Ok(mut p) = progress.lock() {
+                        p.finished = true;
+                        p.message = format!("{} write failed.", label);
+                    }
+                    return;
+                }
+                exported += 1;
+                if exported % 15 == 0 || exported == total {
+                    if let Ok(mut p) = progress.lock() {
+                        p.done = exported;
+                        p.message = format!("Exporting {}: {} / {}...", label, exported, total);
+                    }
+                }
+            }
+            if avi.finish().is_err() {
+                if let Ok(mut p) = progress.lock() {
+                    p.done = exported;
+                    p.finished = true;
+                    p.message = format!("Failed to finalize {}.", label);
+                }
+                return;
+            }
+            let msg = if use_ffmpeg {
+                if let Ok(mut p) = progress.lock() {
+                    p.message = "Encoding MP4 with FFmpeg...".to_owned();
+                }
+                let status = std::process::Command::new("ffmpeg")
+                    .arg("-y")
+                    .arg("-i")
+                    .arg(&avi_path)
+                    .arg("-c:v")
+                    .arg("libx264")
+                    .arg("-pix_fmt")
+                    .arg("yuv420p")
+                    .arg("-crf")
+                    .arg("18")
+                    .arg("-c:a")
+                    .arg("aac")
+                    .arg(&out_path)
+                    .status();
+                match status {
+                    Ok(s) if s.success() => {
+                        let _ = fs::remove_file(&avi_path);
+                        format!("Exported {} frames to {}.", exported, out_path.display())
+                    }
+                    Ok(_) => format!(
+                        "FFmpeg failed; raw AVI kept at {}.",
+                        avi_path.display()
+                    ),
+                    Err(_) => format!(
+                        "FFmpeg not found on PATH; raw AVI kept at {}.",
+                        avi_path.display()
+                    ),
+                }
+            } else {
+                format!("Exported {} frames to {}.", exported, out_path.display())
+            };
+            if let Ok(mut p) = progress.lock() {
+                p.done = exported;
+                p.finished = true;
+                p.message = msg;
+            }
+        });
+    }
+
+    fn movie_on_snapshot_load(&mut self) {
+        let Some(mv) = &mut self.movie else {
+            return;
+        };
+        if !self.movie_read_only {
+            mv.truncate_to_frame(self.movie_frame);
+        }
+        self.movie_alert = Some(if self.movie_read_only {
+            "Read-only: playback resumes from the loaded state at the current movie frame.".to_string()
+        } else {
+            "Recording truncated to the loaded state's frame; continuing to record from here.".to_string()
+        });
     }
 
     fn toggle_pause(&mut self) {
@@ -2045,6 +3269,27 @@ impl App {
                 self.settings.speed_percent = next;
                 save_settings(&self.settings);
             }
+            19 => {
+                self.paused = true;
+                if !self.settings.skip_lag_frames {
+                    self.debug_step_frame();
+                }
+                loop {
+                    let before = self.movie_frame;
+                    self.debug_step_frame();
+                    let lagged = self
+                        .movie
+                        .as_ref()
+                        .map(|m| m.is_lag(before))
+                        .unwrap_or(false);
+                    if !lagged {
+                        break;
+                    }
+                    if self.movie_frame - before > 600 {
+                        break;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2182,9 +3427,112 @@ impl App {
         });
     }
 
+
+
+    fn next_macro_byte(&mut self) -> Option<u8> {
+        let (idx, pos) = self.macro_playing?;
+        let Some(m) = self.tas_macros.get(idx) else {
+            self.macro_playing = None;
+            return None;
+        };
+        if pos >= m.sequence.len() {
+            self.macro_playing = None;
+            return None;
+        }
+        let byte = m.sequence[pos];
+        if pos + 1 >= m.sequence.len() {
+            self.macro_playing = None;
+        } else {
+            self.macro_playing = Some((idx, pos + 1));
+        }
+        Some(byte)
+    }
+
+    fn run_script_for_frame(&mut self) {
+        if !self.tas_script.running {
+            return;
+        }
+        let Some(emu) = &mut self.emu else {
+            return;
+        };
+        let frame = self.movie_frame;
+        let lag_count = self.movie.as_ref().map_or(0, |m| m.lag_count());
+        let joypad_in = emu.bus.frame_input_byte();
+        let rom_bank = self.debug_rom_bank;
+        let vram_bank = emu.bus.debug_vram_bank();
+        let wram_bank = emu.bus.debug_wram_bank();
+        let sram_bank = emu.bus.debug_ram_bank();
+        let mut writes: Vec<(u16, u8)> = Vec::new();
+        let joy_override = {
+            let bus = &emu.bus;
+            let read_fn = |addr: u16| bus.debug_read(addr, rom_bank, vram_bank, wram_bank, sram_bank);
+            let mut write_fn = |addr: u16, val: u8| {
+                writes.push((addr, val));
+            };
+            let mut host = accugb::script::ScriptHost {
+                frame,
+                lag_count,
+                read_byte: &read_fn,
+                write_byte: &mut write_fn,
+                joypad_in,
+                joypad_override: None,
+                draws: Vec::new(),
+                logs: Vec::new(),
+            };
+            self.tas_script.run_frame(&mut host);
+            host.joypad_override
+        };
+        for (addr, v) in writes {
+            match addr {
+                0xA000..=0xBFFF => emu.bus.cheat_write_sram(sram_bank as u8, addr, v),
+                0xC000..=0xDFFF => emu.bus.cheat_write_wram(wram_bank, addr, v),
+                _ => emu.bus.cheat_write(addr, v),
+            }
+        }
+        if let Some(b) = joy_override {
+            emu.bus.set_frame_input(byte_to_states(b));
+            if let Some(mv) = self.movie.as_mut() {
+                if !self.movie_read_only {
+                    mv.set_last_input(b);
+                }
+            }
+        }
+    }
+
     fn debug_step_frame(&mut self) {
-        if let Some(emu) = &mut self.emu {
-            step_frame(&mut emu.cpu, &mut emu.bus, &mut self.serial_cursor);
+        let macro_byte = self.next_macro_byte();
+        if self.emu.is_some() {
+            if let Some(emu) = &mut self.emu {
+                latch_frame_input_free(
+                    &mut emu.bus,
+                    &mut self.movie,
+                    &mut self.movie_frame,
+                    self.movie_read_only,
+                    self.settings.autofire_bits,
+                    self.settings.autofire_period,
+                    self.settings.autohold_bits,
+                    &self.extra_players_state,
+                    macro_byte,
+                );
+            }
+            self.run_script_for_frame();
+            if let Some(emu) = &mut self.emu {
+                let start_m = emu.bus.m_cycles();
+                while !emu.bus.take_frame_ready()
+                    && (emu.bus.m_cycles() - start_m)
+                        < 17_556 * 4 / emu.bus.cycles_per_m() as u64
+                {
+                    emu.cpu.step(&mut emu.bus);
+                }
+                movie_after_frame(
+                    &emu.bus,
+                    &emu.cpu,
+                    &mut self.movie,
+                    self.movie_frame,
+                    self.movie_read_only,
+                    &mut self.movie_alert,
+                );
+            }
             self.presented_frames += 1;
             self.video_dirty = true;
         }
@@ -2439,22 +3787,155 @@ impl App {
     }
 }
 
-fn centered_dialog<'a>(
-    ctx: &'a egui::Context,
-    title: &'a str,
-    open: &'a mut bool,
-    center: &'a mut bool,
+fn detached_window<F>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    open: &mut bool,
+    center: &mut bool,
     offset: egui::Vec2,
-) -> egui::Window<'a> {
-    let mut window = egui::Window::new(title)
-        .open(open)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .resizable(false);
+    add_contents: F,
+) where
+    F: FnOnce(&mut egui::Ui),
+{
+    let viewport_id = egui::ViewportId::from_hash_of(id);
+    let size_id = egui::Id::new("detached_window_size").with(viewport_id);
+    let content_h_id = egui::Id::new("detached_window_content_h").with(viewport_id);
+    if !*open {
+        ctx.data_mut(|d| {
+            d.remove::<egui::Vec2>(size_id);
+            d.remove::<f32>(content_h_id);
+        });
+        return;
+    }
+    let cached_size: Option<egui::Vec2> = ctx.data(|d| d.get_temp(size_id));
+    let mut builder = egui::viewport::ViewportBuilder::default()
+        .with_title(title.to_owned())
+        .with_resizable(true)
+        .with_min_inner_size([200.0, 80.0])
+        .with_drag_and_drop(true);
+    if let Some(size) = cached_size {
+        builder = builder.with_inner_size(size);
+    } else {
+        builder = builder.with_inner_size([200.0, 100.0]);
+    }
     if *center {
-        window = window.current_pos(ctx.content_rect().center() + offset);
+        let base = ctx.content_rect().center() + offset;
+        builder = builder.with_position([base.x - 200.0, base.y - 120.0]);
         *center = false;
     }
-    window
+    let mut contents = Some(add_contents);
+    ctx.show_viewport_immediate(
+        viewport_id,
+        builder,
+        |ctx, _class| {
+            let mut frame = egui::Frame::central_panel(&ctx.style());
+            let margin = frame.inner_margin.sum();
+            let is_sizing_pass = cached_size.is_none();
+            let zoom_scale = if let Some(base) = cached_size {
+                let actual = ctx.content_rect().size();
+                if actual.x > 1.0 && actual.y > 1.0 && base.x > 1.0 && base.y > 1.0 {
+                    (actual.x / base.x).min(actual.y / base.y).sqrt().clamp(0.85, 1.75)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let scaled_style = (zoom_scale - 1.0).abs() > 0.01;
+            let orig_style = if scaled_style && !is_sizing_pass {
+                let orig = Arc::clone(ctx.style());
+                let mut next = (*orig).clone();
+                if let Some(font_id) = next.override_font_id.as_mut() {
+                    font_id.size *= zoom_scale;
+                }
+                for font_id in next.text_styles.values_mut() {
+                    font_id.size *= zoom_scale;
+                }
+                next.spacing.item_spacing *= zoom_scale;
+                next.spacing.button_padding *= zoom_scale;
+                next.spacing.interact_size *= zoom_scale;
+                next.spacing.indent *= zoom_scale;
+                next.spacing.icon_width *= zoom_scale;
+                next.spacing.icon_width_inner *= zoom_scale;
+                next.spacing.icon_spacing *= zoom_scale;
+                next.spacing.combo_width *= zoom_scale;
+                next.spacing.text_edit_width *= zoom_scale;
+                ctx.set_style(next);
+                frame.inner_margin = egui::Margin {
+                    left: (frame.inner_margin.left as f32 * zoom_scale).round() as i8,
+                    right: (frame.inner_margin.right as f32 * zoom_scale).round() as i8,
+                    top: (frame.inner_margin.top as f32 * zoom_scale).round() as i8,
+                    bottom: (frame.inner_margin.bottom as f32 * zoom_scale).round() as i8,
+                };
+                Some(orig)
+            } else {
+                None
+            };
+
+            let zoom_id = egui::Id::new("detached_window_zoom").with(viewport_id);
+            ctx.data_mut(|d| d.insert_temp(zoom_id, zoom_scale));
+            if let Some(f) = contents.take() {
+                let mut desired_size_update: Option<egui::Vec2> = None;
+                egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                    if is_sizing_pass {
+                        let max_rect = egui::Rect::from_min_size(
+                            ui.next_widget_position(),
+                            egui::vec2(1.0, 2000.0),
+                        );
+                        let resp = ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(max_rect)
+                                .sizing_pass()
+                                .invisible(),
+                            |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                f(ui);
+                            },
+                        );
+                        desired_size_update = Some((resp.response.rect.size() + margin).ceil());
+                    } else {
+                        let avail_h = ui.available_height();
+                        let last_h: f32 = ui
+                            .ctx()
+                            .data(|d| d.get_temp(content_h_id))
+                            .unwrap_or(0.0);
+                        let pad_y = if last_h > 0.0 && avail_h > last_h {
+                            (avail_h - last_h) * 0.5
+                        } else {
+                            0.0
+                        };
+                        if pad_y > 0.5 {
+                            ui.add_space(pad_y);
+                        }
+                        let resp = ui.vertical_centered(|ui| {
+                            f(ui);
+                        });
+                        let measured_h = resp.response.rect.height();
+                        if measured_h > 1.0 {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(content_h_id, measured_h));
+                        }
+                    }
+                });
+                if let Some(desired_size) = desired_size_update {
+                    ctx.data_mut(|d| d.insert_temp(size_id, desired_size));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(desired_size));
+                    ctx.request_repaint();
+                }
+            } else {
+                egui::CentralPanel::default().frame(frame).show(ctx, |_ui| {});
+            }
+            if let Some(orig) = orig_style {
+                ctx.set_style(orig);
+            }
+            ctx.data_mut(|d| d.remove::<f32>(zoom_id));
+            if ctx.input(|i| i.viewport().close_requested()) {
+                *open = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        },
+    );
 }
 
 fn directory_row(
@@ -2482,15 +3963,22 @@ fn directory_row(
     let button_h =
         (galley.size().y + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(DIRECTORY_PATH_WIDTH, button_h),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
+        if !value.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Clear").clicked() {
+                    value.clear();
+                    changed = true;
+                }
+                let btn_w = if ui.is_sizing_pass() {
+                    DIRECTORY_PATH_WIDTH
+                } else {
+                    ui.available_width().max(DIRECTORY_PATH_WIDTH)
+                };
                 if ui
                     .add(
                         egui::Button::new(display)
                             .wrap_mode(egui::TextWrapMode::Wrap)
-                            .min_size(egui::vec2(DIRECTORY_PATH_WIDTH, button_h)),
+                            .min_size(egui::vec2(btn_w, button_h)),
                     )
                     .clicked()
                 {
@@ -2510,14 +3998,46 @@ fn directory_row(
                         changed = true;
                     }
                 }
-            },
-        );
-        if !value.is_empty() && ui.button("Clear").clicked() {
-            value.clear();
-            changed = true;
+            });
+        } else {
+            let btn_w = if ui.is_sizing_pass() {
+                DIRECTORY_PATH_WIDTH
+            } else {
+                ui.available_width().max(DIRECTORY_PATH_WIDTH)
+            };
+            if ui
+                .add(
+                    egui::Button::new(display)
+                        .wrap_mode(egui::TextWrapMode::Wrap)
+                        .min_size(egui::vec2(btn_w, button_h)),
+                )
+                .clicked()
+            {
+                let title = if pick_file {
+                    format!("Select {label} File")
+                } else {
+                    format!("Select {label} Directory")
+                };
+                let dialog = rfd::FileDialog::new().set_title(title);
+                let picked = if pick_file {
+                    dialog.pick_file()
+                } else {
+                    dialog.pick_folder()
+                };
+                if let Some(path) = picked {
+                    *value = path.display().to_string();
+                    changed = true;
+                }
+            }
         }
     });
     changed
+}
+
+fn effective_ui_scale(ui: &egui::Ui, base_scale: f32) -> f32 {
+    let zoom_id = egui::Id::new("detached_window_zoom").with(ui.ctx().viewport_id());
+    let zoom: f32 = ui.ctx().data(|d| d.get_temp(zoom_id)).unwrap_or(1.0);
+    base_scale * zoom
 }
 
 fn settings_row(
@@ -2534,7 +4054,12 @@ fn settings_row(
         .fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(), font_id, egui::Color32::WHITE))
         .size();
     let column_w = SETTINGS_LABEL_WIDTH * scale;
-    let row_w = column_w + SETTINGS_ROW_GAP * scale + SETTINGS_FIELD_WIDTH * scale;
+    let min_row_w = column_w + SETTINGS_ROW_GAP * scale + SETTINGS_FIELD_WIDTH * scale;
+    let row_w = if ui.is_sizing_pass() {
+        min_row_w
+    } else {
+        ui.available_width().max(min_row_w)
+    };
     let row_h =
         (text_size.y + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(
@@ -2770,6 +4295,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.extra_players_state = extra_players;
         if let Some(emu) = &mut self.emu {
             for (i, states) in extra_players.iter().enumerate() {
                 emu.bus.set_player_buttons(i + 1, *states);
@@ -2937,12 +4463,26 @@ impl eframe::App for App {
         }
 
         let now = Instant::now();
+        let ff_held = ctx.input(|i| {
+            self.settings
+                .hotkeys
+                .get(20)
+                .map(|steps| {
+                    steps.iter().all(|s| {
+                        egui_key_for_id(&s.key).map_or(false, |k| i.keys_down.contains(&k))
+                    })
+                })
+                .unwrap_or(false)
+        });
+        let effective_speed = if ff_held {
+            self.settings.speed_percent.max(400)
+        } else {
+            self.settings.speed_percent
+        };
         let effective_frame_duration = Duration::from_nanos(
-            (self.frame_duration.as_nanos() * 100
-                / self.settings.speed_percent.max(1) as u128) as u64,
+            (self.frame_duration.as_nanos() * 100 / effective_speed.max(1) as u128) as u64,
         );
-        let max_catchup =
-            MAX_CATCHUP_FRAMES.max(self.settings.speed_percent / 100 * 8);
+        let max_catchup = MAX_CATCHUP_FRAMES.max(effective_speed / 100 * 8);
         let (frames_to_run, next_frame, resynced) = schedule_frames(
             self.next_frame,
             now,
@@ -2978,6 +4518,84 @@ impl eframe::App for App {
                     let frame_start_m = emu.bus.m_cycles();
                     let mut hit_breakpoint = false;
                     let mut hit_watchpoint = false;
+                    let macro_byte = if let Some((idx, pos)) = self.macro_playing {
+                        if let Some(m) = self.tas_macros.get(idx) {
+                            if pos < m.sequence.len() {
+                                let b = m.sequence[pos];
+                                self.macro_playing = if pos + 1 >= m.sequence.len() {
+                                    None
+                                } else {
+                                    Some((idx, pos + 1))
+                                };
+                                Some(b)
+                            } else {
+                                self.macro_playing = None;
+                                None
+                            }
+                        } else {
+                            self.macro_playing = None;
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    latch_frame_input_free(
+                        &mut emu.bus,
+                        &mut self.movie,
+                        &mut self.movie_frame,
+                        self.movie_read_only,
+                        self.settings.autofire_bits,
+                        self.settings.autofire_period,
+                        self.settings.autohold_bits,
+                        &self.extra_players_state,
+                        macro_byte,
+                    );
+                    if self.tas_script.running {
+                        let frame = self.movie_frame;
+                        let lag_count = self.movie.as_ref().map_or(0, |m| m.lag_count());
+                        let joypad_in = emu.bus.frame_input_byte();
+                        let rom_bank = self.debug_rom_bank;
+                        let vram_bank = emu.bus.debug_vram_bank();
+                        let wram_bank = emu.bus.debug_wram_bank();
+                        let sram_bank = emu.bus.debug_ram_bank();
+                        let mut writes: Vec<(u16, u8)> = Vec::new();
+                        let joy_override = {
+                            let bus = &emu.bus;
+                            let read_fn = |addr: u16| {
+                                bus.debug_read(addr, rom_bank, vram_bank, wram_bank, sram_bank)
+                            };
+                            let mut write_fn = |addr: u16, val: u8| {
+                                writes.push((addr, val));
+                            };
+                            let mut host = accugb::script::ScriptHost {
+                                frame,
+                                lag_count,
+                                read_byte: &read_fn,
+                                write_byte: &mut write_fn,
+                                joypad_in,
+                                joypad_override: None,
+                                draws: Vec::new(),
+                                logs: Vec::new(),
+                            };
+                            self.tas_script.run_frame(&mut host);
+                            host.joypad_override
+                        };
+                        for (addr, v) in writes {
+                            match addr {
+                                0xA000..=0xBFFF => emu.bus.cheat_write_sram(sram_bank as u8, addr, v),
+                                0xC000..=0xDFFF => emu.bus.cheat_write_wram(wram_bank, addr, v),
+                                _ => emu.bus.cheat_write(addr, v),
+                            }
+                        }
+                        if let Some(b) = joy_override {
+                            emu.bus.set_frame_input(byte_to_states(b));
+                            if let Some(mv) = self.movie.as_mut() {
+                                if !self.movie_read_only {
+                                    mv.set_last_input(b);
+                                }
+                            }
+                        }
+                    }
                     while !emu.bus.take_frame_ready()
                         && (emu.bus.m_cycles() - frame_start_m)
                             < 17_556 * 4 / emu.bus.cycles_per_m() as u64
@@ -3031,6 +4649,14 @@ impl eframe::App for App {
                             self.serial_cursor = serial.len();
                         }
                     }
+                    movie_after_frame(
+                        &emu.bus,
+                        &emu.cpu,
+                        &mut self.movie,
+                        self.movie_frame,
+                        self.movie_read_only,
+                        &mut self.movie_alert,
+                    );
                     ran += 1;
                     self.presented_frames += 1;
                     if ran > scheduled {
@@ -3104,7 +4730,7 @@ impl eframe::App for App {
             for sample in new_samples.iter_mut() {
                 *sample = quantize_sample(*sample * gain, depth);
             }
-            new_samples = resample_for_speed(&new_samples, self.settings.speed_percent);
+            new_samples = resample_for_speed(&new_samples, effective_speed);
             let audio_sink = self
                 .audio
                 .as_ref()
@@ -3129,6 +4755,20 @@ impl eframe::App for App {
         }
 
         {
+            if let Some(emu) = &self.emu {
+                let bus = &emu.bus;
+                let rom_bank = self.debug_rom_bank;
+                let vram_bank = bus.debug_vram_bank();
+                let wram_bank = bus.debug_wram_bank();
+                let sram_bank = bus.debug_ram_bank();
+                let read = |addr: u16| bus.debug_read(addr, rom_bank, vram_bank, wram_bank, sram_bank);
+                if self.show_ram_search_window || self.ram_search.auto_search {
+                    self.ram_search.refresh(read);
+                }
+                if self.show_ram_watch_window {
+                    self.ram_watch.refresh(read);
+                }
+            }
             self.fps_frames += frames_run;
             let elapsed = self.fps_start.elapsed();
             if elapsed >= Duration::from_secs(1) {
@@ -3263,6 +4903,10 @@ impl eframe::App for App {
                 .unwrap_or_else(|| vec![false; 9]);
             let undo_available = match (&self.rom_path, &self.undo_snapshot) {
                 (Some(path), Some((undo_path, _))) => path == undo_path,
+                _ => false,
+            };
+            let undo_save_available = match (&self.rom_path, &self.undo_save) {
+                (Some(path), Some((undo_path, _, _, _))) => path == undo_path,
                 _ => false,
             };
             ui.horizontal(|ui| {
@@ -3405,6 +5049,18 @@ impl eframe::App for App {
                                 .clicked()
                             {
                                 self.undo_last_load();
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    undo_save_available,
+                                    egui::Button::new("Undo Save Overwrite")
+                                        .wrap_mode(egui::TextWrapMode::Wrap)
+                                        .min_size(egui::vec2(item_width, 0.0)),
+                                )
+                                .clicked()
+                            {
+                                self.undo_last_save();
                                 ui.close();
                             }
                             if ui
@@ -3604,6 +5260,21 @@ impl eframe::App for App {
                                     self.center_ppu_window = true;
                                     ui.close();
                                 }
+                                if ui.button("RAM Search").clicked() {
+                                    self.show_ram_search_window = true;
+                                    self.center_ram_search_window = true;
+                                    ui.close();
+                                }
+                                if ui.button("RAM Watch").clicked() {
+                                    self.show_ram_watch_window = true;
+                                    self.center_ram_watch_window = true;
+                                    ui.close();
+                                }
+                                if ui.button("Lua Script").clicked() {
+                                    self.show_script_window = true;
+                                    self.center_script_window = true;
+                                    ui.close();
+                                }
                                 if ui
                                     .selectable_label(self.prof_on, "Profiler Log")
                                     .clicked()
@@ -3632,6 +5303,18 @@ impl eframe::App for App {
                                     ui.close();
                                 }
                             });
+                            if ui
+                                .add(
+                                    egui::Button::new("TAS")
+                                        .wrap_mode(egui::TextWrapMode::Wrap)
+                                        .min_size(egui::vec2(item_width, 0.0)),
+                                )
+                                .clicked()
+                            {
+                                self.show_tas_window = true;
+                                self.center_tas_window = true;
+                                ui.close();
+                            }
                             ui.menu_button("Speed", |ui| {
                                 for speed in SPEED_PRESETS {
                                     if ui
@@ -3683,6 +5366,8 @@ impl eframe::App for App {
                             {
                                 self.show_updates_window = true;
                                 self.center_updates_window = true;
+                                self.update_check_auto_popup = false;
+                                spawn_update_check(Arc::clone(&self.update_check_state));
                                 ui.close();
                             }
                             if ui
@@ -3886,6 +5571,14 @@ impl eframe::App for App {
                         &mut self.rgba,
                         effective_blend,
                     );
+                    if self.settings.sharpen_percent > 0 {
+                        accugb::video::apply_sharpen(
+                            &mut self.rgba,
+                            self.disp_w,
+                            self.disp_h,
+                            self.settings.sharpen_percent as f32 / 100.0,
+                        );
+                    }
                     self.blended_frames = self.presented_frames;
                     self.video_dirty = false;
                     converted = true;
@@ -3913,7 +5606,16 @@ impl eframe::App for App {
                         .min(avail.height() / self.disp_h as f32);
                     let ppp = ui.pixels_per_point();
                     let crisp_scale = (fit_scale * ppp).floor();
-                    let size = if crisp_scale.is_finite() && crisp_scale >= 1.0 {
+                    let size = if self.settings.integer_scale == accugb::video::IntegerScale::Off {
+                        if fit_scale.is_finite() && fit_scale > 0.0 {
+                            egui::vec2(
+                                aspect_w * fit_scale,
+                                self.disp_h as f32 * fit_scale,
+                            )
+                        } else {
+                            egui::vec2(aspect_w, self.disp_h as f32)
+                        }
+                    } else if crisp_scale.is_finite() && crisp_scale >= 1.0 {
                         egui::vec2(
                             aspect_w * crisp_scale / ppp,
                             self.disp_h as f32 * crisp_scale / ppp,
@@ -3937,8 +5639,80 @@ impl eframe::App for App {
                     };
                     let rect = egui::Rect::from_center_size(avail.center() + rumble_offset, size);
                     self.emu_image_rect = Some(rect);
+                    if self.settings.bezel == accugb::video::Bezel::Full {
+                        let inflate = 14.0;
+                        ui.painter().rect_filled(
+                            rect.expand(inflate),
+                            egui::CornerRadius::same(18),
+                            egui::Color32::from_gray(28),
+                        );
+                        ui.painter().rect_stroke(
+                            rect.expand(inflate),
+                            egui::CornerRadius::same(18),
+                            egui::Stroke::new(1.5, egui::Color32::from_gray(90)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     let sized = egui::load::SizedTexture::new(texture.id(), size);
                     ui.put(rect, egui::Image::new(sized));
+                    match self.settings.bezel {
+                        accugb::video::Bezel::Off => {}
+                        accugb::video::Bezel::Minimal => {
+                            let stroke = egui::Stroke::new(
+                                2.0,
+                                egui::Color32::from_black_alpha(110),
+                            );
+                            ui.painter().rect_stroke(
+                                rect.expand(1.0),
+                                egui::CornerRadius::same(6),
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        accugb::video::Bezel::Full => {
+                            ui.painter().rect_stroke(
+                                rect.expand(2.0),
+                                egui::CornerRadius::same(6),
+                                egui::Stroke::new(2.0, egui::Color32::from_black_alpha(110)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                    if self.settings.lcd_grid != accugb::video::LcdGrid::Off {
+                        let alpha = match self.settings.lcd_grid {
+                            accugb::video::LcdGrid::Subtle => 36,
+                            accugb::video::LcdGrid::Strong => 92,
+                            accugb::video::LcdGrid::DmgMatrix => 64,
+                            accugb::video::LcdGrid::Off => 0,
+                        };
+                        let cell_w = size.x / self.disp_w as f32;
+                        let cell_h = size.y / self.disp_h as f32;
+                        let line_col = egui::Color32::from_black_alpha(alpha);
+                        let gl = |min: egui::Pos2, max: egui::Pos2| {
+                            ui.painter().line_segment(
+                                [min, max],
+                                egui::Stroke::new(1.0, line_col),
+                            );
+                        };
+                        if cell_w > 1.5 {
+                            for x in 1..self.disp_w {
+                                let lx = rect.min.x + cell_w * x as f32;
+                                gl(
+                                    egui::pos2(lx, rect.min.y),
+                                    egui::pos2(lx, rect.max.y),
+                                );
+                            }
+                        }
+                        if cell_h > 1.5 {
+                            for y in 1..self.disp_h {
+                                let ly = rect.min.y + cell_h * y as f32;
+                                gl(
+                                    egui::pos2(rect.min.x, ly),
+                                    egui::pos2(rect.max.x, ly),
+                                );
+                            }
+                        }
+                    }
                 }
                 if self.settings.show_fps == ShowFps::Overlay {
                     let text = format!("{:.0} fps", self.fps_value);
@@ -3996,6 +5770,149 @@ impl eframe::App for App {
                     ui.painter()
                         .text(pos, anchor, text, font_id, egui::Color32::WHITE);
                 }
+                if self.settings.show_tas_hud {
+                    if let Some(mv) = &self.movie {
+                        let cur = if self.movie_read_only {
+                            mv.input_at_frame(self.movie_frame)
+                        } else {
+                            None
+                        };
+                        let byte = cur.unwrap_or_else(|| {
+                            self.emu
+                                .as_ref()
+                                .map(|e| e.bus.frame_input_byte())
+                                .unwrap_or(0)
+                        });
+                        let glyphs = ['R', 'L', 'U', 'D', 'A', 'B', 'S', 'T'];
+                        let mut input_str = String::with_capacity(16);
+                        for (i, ch) in glyphs.iter().enumerate() {
+                            input_str.push(if byte & (1 << i) != 0 { *ch } else { '.' });
+                            if i + 1 < glyphs.len() {
+                                input_str.push(' ');
+                            }
+                        }
+                        let mode = if self.movie_read_only { "PLAY" } else { "REC" };
+                        let hud_text = format!(
+                            "{} {}/{} L:{} RR:{}\n{}",
+                            mode,
+                            self.movie_frame,
+                            mv.total_frames(),
+                            mv.lag_count(),
+                            mv.rerecords,
+                            input_str
+                        );
+                        let font_id = egui::FontId::new(
+                            12.0 * self.ui_font_size / BASE_UI_FONT_SIZE,
+                            egui::FontFamily::Name("early_gameboy".into()),
+                        );
+                        let galley = ui.fonts_mut(|fonts| {
+                            fonts.layout(
+                                hud_text.clone(),
+                                font_id.clone(),
+                                egui::Color32::WHITE,
+                                f32::INFINITY,
+                            )
+                        });
+                        let text_size = galley.size();
+                        let y_offset = if self.settings.show_fps == ShowFps::Overlay
+                            && self.settings.fps_overlay_position == FpsOverlayPosition::BottomLeft
+                        {
+                            32.0
+                        } else {
+                            8.0
+                        };
+                        let pos = egui::pos2(panel_avail.min.x + 8.0, panel_avail.max.y - y_offset);
+                        let bg_rect = egui::Rect::from_min_size(
+                            egui::pos2(pos.x - 4.0, pos.y - text_size.y - 2.0),
+                            text_size + egui::vec2(8.0, 4.0),
+                        );
+                        ui.painter().rect_filled(
+                            bg_rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_black_alpha(160),
+                        );
+                        ui.painter().text(
+                            pos,
+                            egui::Align2::LEFT_BOTTOM,
+                            hud_text,
+                            font_id,
+                            egui::Color32::WHITE,
+                        );
+                    }
+                }
+                if let Some(mv) = &self.movie {
+                    if let Some(sub) = mv.subtitle_at(self.movie_frame) {
+                        let font_id = egui::FontId::new(
+                            13.0 * self.ui_font_size / BASE_UI_FONT_SIZE,
+                            egui::FontFamily::Name("early_gameboy".into()),
+                        );
+                        let galley = ui.fonts_mut(|fonts| {
+                            fonts.layout(
+                                sub.to_owned(),
+                                font_id.clone(),
+                                egui::Color32::YELLOW,
+                                panel_avail.width() - 32.0,
+                            )
+                        });
+                        let text_size = galley.size();
+                        let pos = egui::pos2(panel_avail.center().x, panel_avail.max.y - 12.0);
+                        let bg_rect = egui::Rect::from_min_size(
+                            egui::pos2(
+                                pos.x - text_size.x * 0.5 - 6.0,
+                                pos.y - text_size.y - 3.0,
+                            ),
+                            text_size + egui::vec2(12.0, 6.0),
+                        );
+                        ui.painter().rect_filled(
+                            bg_rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_black_alpha(180),
+                        );
+                        ui.painter().text(
+                            pos,
+                            egui::Align2::CENTER_BOTTOM,
+                            sub,
+                            font_id,
+                            egui::Color32::YELLOW,
+                        );
+                    }
+                }
+                if self.tas_script.running && !self.tas_script.last_draws.is_empty() {
+                    if let Some(rect) = self.emu_image_rect {
+                        let sx = rect.width() / self.disp_w.max(1) as f32;
+                        let sy = rect.height() / self.disp_h.max(1) as f32;
+                        let font_id = egui::FontId::new(
+                            12.0 * self.ui_font_size / BASE_UI_FONT_SIZE,
+                            egui::FontFamily::Name("early_gameboy".into()),
+                        );
+                        for draw in &self.tas_script.last_draws {
+                            match draw {
+                                accugb::script::GuiDraw::Text { x, y, text } => {
+                                    let pos = egui::pos2(rect.min.x + *x * sx, rect.min.y + *y * sy);
+                                    ui.painter().text(
+                                        pos,
+                                        egui::Align2::LEFT_TOP,
+                                        text,
+                                        font_id.clone(),
+                                        egui::Color32::LIGHT_GREEN,
+                                    );
+                                }
+                                accugb::script::GuiDraw::Rect { x, y, w, h } => {
+                                    let r = egui::Rect::from_min_size(
+                                        egui::pos2(rect.min.x + *x * sx, rect.min.y + *y * sy),
+                                        egui::vec2(*w * sx, *h * sy),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        r,
+                                        egui::CornerRadius::ZERO,
+                                        egui::Stroke::new(1.5, egui::Color32::LIGHT_GREEN),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         });
 
@@ -4014,6 +5931,9 @@ impl eframe::App for App {
             self.show_debug_window,
             self.show_disasm_window,
             self.show_ppu_window,
+            self.show_ram_search_window,
+            self.show_ram_watch_window,
+            self.show_script_window,
         ]
         .iter()
         .filter(|&&open| open)
@@ -4021,18 +5941,103 @@ impl eframe::App for App {
         let cascade_offset =
             egui::vec2(28.0, 28.0) * open_windows.saturating_sub(1) as f32;
 
-        centered_dialog(
+        let update_snapshot = self
+            .update_check_state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or(UpdateCheckState::Idle);
+        if self.update_check_auto_popup {
+            match &update_snapshot {
+                UpdateCheckState::Available { .. } => {
+                    self.show_updates_window = true;
+                    self.center_updates_window = true;
+                    self.update_check_auto_popup = false;
+                }
+                UpdateCheckState::UpToDate | UpdateCheckState::Error(_) => {
+                    self.update_check_auto_popup = false;
+                }
+                _ => {}
+            }
+        }
+        let mut recheck_updates = false;
+        let mut open_update_url: Option<String> = None;
+        let update_state_tag: u8 = match &update_snapshot {
+            UpdateCheckState::Idle => 0,
+            UpdateCheckState::Checking => 1,
+            UpdateCheckState::UpToDate => 2,
+            UpdateCheckState::Available { .. } => 3,
+            UpdateCheckState::Error(_) => 4,
+        };
+        let updates_vp = egui::ViewportId::from_hash_of("show_updates_window");
+        let updates_tag_id = egui::Id::new("updates_window_state_tag");
+        let prev_tag: Option<u8> = ctx.data(|d| d.get_temp(updates_tag_id));
+        if prev_tag != Some(update_state_tag) {
+            ctx.data_mut(|d| {
+                d.insert_temp(updates_tag_id, update_state_tag);
+                d.remove::<egui::Vec2>(egui::Id::new("detached_window_size").with(updates_vp));
+            });
+        }
+        let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+        detached_window(
             &ctx,
-            "Check for Updates",
+            "show_updates_window", "Check for Updates",
             &mut self.show_updates_window,
             &mut self.center_updates_window,
             cascade_offset,
-        )
-        .show(&ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.label("You are on the latest version.");
-            });
-        });
+            |ui| {
+                ui.set_min_size(egui::vec2(360.0 * scale, 0.0));
+                ui.vertical_centered(|ui| {
+                    match &update_snapshot {
+                        UpdateCheckState::Idle => {
+                            ui.label(format!("Current version: v{}", env!("CARGO_PKG_VERSION")));
+                            if ui.button("Check Now").clicked() {
+                                recheck_updates = true;
+                            }
+                        }
+                        UpdateCheckState::Checking => {
+                            ui.label("Checking for updates...");
+                        }
+                        UpdateCheckState::UpToDate => {
+                            ui.label(format!(
+                                "You are on the latest version (v{}).",
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                            if ui.button("Check Again").clicked() {
+                                recheck_updates = true;
+                            }
+                        }
+                        UpdateCheckState::Available { version, date, url } => {
+                            ui.label(format!("Update available: {}", version));
+                            if !date.is_empty() {
+                                ui.label(format!("Released: {}", date));
+                            }
+                            ui.label(format!("Current: v{}", env!("CARGO_PKG_VERSION")));
+                            ui.horizontal(|ui| {
+                                if ui.button("Download").clicked() {
+                                    open_update_url = Some(url.clone());
+                                }
+                                if ui.button("Check Again").clicked() {
+                                    recheck_updates = true;
+                                }
+                            });
+                        }
+                        UpdateCheckState::Error(err) => {
+                            ui.label("Update check failed.");
+                            ui.label(err.as_str());
+                            if ui.button("Retry").clicked() {
+                                recheck_updates = true;
+                            }
+                        }
+                    }
+                });
+            },
+        );
+        if recheck_updates {
+            spawn_update_check(Arc::clone(&self.update_check_state));
+        }
+        if let Some(url) = open_update_url {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
 
         if self.show_about_window && self.icon_texture.is_none() {
             if let Ok(img) = image::load_from_memory(include_bytes!("../assets/accugb.png")) {
@@ -4052,14 +6057,14 @@ impl eframe::App for App {
             }
         }
 
-        centered_dialog(
+        detached_window(
             &ctx,
-            "About",
+            "show_about_window", "About",
             &mut self.show_about_window,
             &mut self.center_about_window,
             cascade_offset,
-        )
-        .show(&ctx, |ui| {
+            |ui| {
+
                 ui.vertical_centered(|ui| {
                     if let Some(texture) = &self.icon_texture {
                         let display_w = 128.0;
@@ -4084,16 +6089,15 @@ impl eframe::App for App {
             });
 
         let mut boot_changed = false;
-        centered_dialog(
+        detached_window(
             &ctx,
-            "General",
+            "show_general_window", "General",
             &mut self.show_general_window,
             &mut self.center_general_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
-            let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+            |ui| {
+
+            let scale = effective_ui_scale(ui, self.ui_font_size / BASE_UI_FONT_SIZE);
             ui.set_min_size(egui::vec2(
                 (SETTINGS_LABEL_WIDTH + SETTINGS_ROW_GAP + SETTINGS_FIELD_WIDTH) * scale,
                 0.0,
@@ -4394,15 +6398,14 @@ impl eframe::App for App {
                 ));
             }
         }
-        centered_dialog(
+        detached_window(
             &ctx,
-            "Directories",
+            "show_directories_window", "Directories",
             &mut self.show_directories_window,
             &mut self.center_directories_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
+            |ui| {
+
             let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
             ui.set_min_size(egui::vec2(DIRECTORY_PATH_WIDTH, 0.0));
             ui.spacing_mut().item_spacing.y = 16.0;
@@ -4446,18 +6449,32 @@ impl eframe::App for App {
         let mut input_reset = false;
         let mut input_clear = false;
         let mut open_hotkeys = false;
+        let mut input_bound: Option<&'static str> = None;
+        let mut input_cancel = false;
         let prev_allow_opposites = self.settings.allow_opposites;
         let prev_mouse_tilt = self.settings.mouse_tilt;
-        centered_dialog(
+        detached_window(
             &ctx,
-            "Input",
+            "show_input_window", "Input",
             &mut self.show_input_window,
             &mut self.center_input_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
-            let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+            |ui| {
+
+            if self.input_listening.is_some() {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    input_cancel = true;
+                } else {
+                    ui.input(|i| {
+                        for def in bindable_keys().iter() {
+                            if i.key_pressed(def.key) {
+                                input_bound = Some(def.id.as_str());
+                            }
+                        }
+                    });
+                }
+            }
+            let scale = effective_ui_scale(ui, self.ui_font_size / BASE_UI_FONT_SIZE);
             ui.set_min_size(egui::vec2(
                 (SETTINGS_LABEL_WIDTH + SETTINGS_ROW_GAP + SETTINGS_FIELD_WIDTH) * scale,
                 0.0,
@@ -4670,18 +6687,47 @@ impl eframe::App for App {
             self.sync_input_bindings();
             save_settings(&self.settings);
         }
+        if input_cancel {
+            self.input_listening = None;
+        } else if let Some(id) = input_bound {
+            if let Some((player, action)) = self.input_listening {
+                self.settings.input[player][action] = id.to_owned();
+                self.sync_input_bindings();
+                save_settings(&self.settings);
+                self.input_listening = None;
+            }
+        }
         let mut hotkeys_reset = false;
         let mut hotkeys_clear = false;
-        centered_dialog(
+        let mut hotkey_bound: Option<HotkeyStep> = None;
+        let mut hotkey_cancel = false;
+        detached_window(
             &ctx,
-            "Hotkeys",
+            "show_hotkeys_window", "Hotkeys",
             &mut self.show_hotkeys_window,
             &mut self.center_hotkeys_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
-            let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+            |ui| {
+
+            if self.hotkey_listening.is_some() {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    hotkey_cancel = true;
+                } else {
+                    ui.input(|i| {
+                        for def in bindable_keys().iter() {
+                            if i.key_pressed(def.key) {
+                                hotkey_bound = Some(HotkeyStep {
+                                    ctrl: i.modifiers.ctrl,
+                                    alt: i.modifiers.alt,
+                                    shift: i.modifiers.shift,
+                                    key: def.id.clone(),
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+            let scale = effective_ui_scale(ui, self.ui_font_size / BASE_UI_FONT_SIZE);
             ui.set_min_size(egui::vec2(
                 (SETTINGS_LABEL_WIDTH + SETTINGS_ROW_GAP + SETTINGS_FIELD_WIDTH) * scale,
                 0.0,
@@ -4736,22 +6782,32 @@ impl eframe::App for App {
             self.settings.hotkeys = vec![Vec::new(); HOTKEY_IDS.len()];
             save_settings(&self.settings);
         }
+        if hotkey_cancel {
+            self.hotkey_listening = None;
+        } else if let Some(step) = hotkey_bound {
+            if let Some(action) = self.hotkey_listening {
+                if action < self.settings.hotkeys.len() {
+                    self.settings.hotkeys[action] = vec![step];
+                }
+                save_settings(&self.settings);
+                self.hotkey_listening = None;
+            }
+        }
         let prev_audio_enabled = self.settings.audio_enabled;
         let prev_hp_filter = self.settings.hp_filter;
         let prev_volume = self.settings.volume;
         let prev_interference_volume = self.settings.interference_volume;
         let prev_audio_depth = self.settings.audio_depth;
         let prev_sample_rate = self.settings.sample_rate;
-        centered_dialog(
+        detached_window(
             &ctx,
-            "Audio",
+            "show_audio_window", "Audio",
             &mut self.show_audio_window,
             &mut self.center_audio_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
-            let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+            |ui| {
+
+            let scale = effective_ui_scale(ui, self.ui_font_size / BASE_UI_FONT_SIZE);
             ui.set_min_size(egui::vec2(
                 (SETTINGS_LABEL_WIDTH + SETTINGS_ROW_GAP + SETTINGS_FIELD_WIDTH) * scale,
                 0.0,
@@ -4892,16 +6948,15 @@ impl eframe::App for App {
         let prev_gbc_lcd_colors = self.settings.gbc_lcd_colors;
         let prev_borders = self.settings.borders;
         let prev_gb_colors = self.settings.gb_colors;
-        centered_dialog(
+        detached_window(
             &ctx,
-            "Video",
+            "show_video_window", "Video",
             &mut self.show_video_window,
             &mut self.center_video_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
-            let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+            |ui| {
+
+            let scale = effective_ui_scale(ui, self.ui_font_size / BASE_UI_FONT_SIZE);
             ui.set_min_size(egui::vec2(
                 (SETTINGS_LABEL_WIDTH + SETTINGS_ROW_GAP + SETTINGS_FIELD_WIDTH) * scale,
                 0.0,
@@ -4967,6 +7022,8 @@ impl eframe::App for App {
                     (accugb::video::FrameBlend::Gbc, "GBC"),
                     (accugb::video::FrameBlend::AutoLcd, "Auto LCD"),
                     (accugb::video::FrameBlend::Mgb, "MGB"),
+                    (accugb::video::FrameBlend::DmgPanel, "DMG Panel (heavy ghost)"),
+                    (accugb::video::FrameBlend::Ghosting, "Ghosting (directional smear)"),
                 ];
                 egui::ComboBox::from_id_salt("frame_blend")
                     .width(SETTINGS_FIELD_WIDTH * scale)
@@ -5075,6 +7132,77 @@ impl eframe::App for App {
                         }
                     });
             });
+            settings_row(ui, "LCD Grid:", scale, |ui| {
+                let options = [
+                    (accugb::video::LcdGrid::Off, "Off"),
+                    (accugb::video::LcdGrid::Subtle, "Subtle"),
+                    (accugb::video::LcdGrid::Strong, "Strong"),
+                    (accugb::video::LcdGrid::DmgMatrix, "DMG Matrix"),
+                ];
+                egui::ComboBox::from_id_salt("lcd_grid")
+                    .width(SETTINGS_FIELD_WIDTH * scale)
+                    .selected_text(
+                        options
+                            .iter()
+                            .find(|(value, _)| *value == self.settings.lcd_grid)
+                            .map_or("Off", |(_, label)| label),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (value, label) in options {
+                            ui.selectable_value(&mut self.settings.lcd_grid, value, label);
+                        }
+                    });
+            });
+            settings_row(ui, "Sharpen:", scale, |ui| {
+                let mut pct = self.settings.sharpen_percent as f32;
+                if ui
+                    .add(egui::Slider::new(&mut pct, 0.0..=200.0).text("%"))
+                    .changed()
+                {
+                    self.settings.sharpen_percent = pct.round() as u32;
+                    save_settings(&self.settings);
+                }
+            });
+            settings_row(ui, "Integer Scale:", scale, |ui| {
+                egui::ComboBox::from_id_salt("integer_scale")
+                    .width(SETTINGS_FIELD_WIDTH * scale)
+                    .selected_text(match self.settings.integer_scale {
+                        accugb::video::IntegerScale::Auto => "Auto",
+                        accugb::video::IntegerScale::Off => "Off",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings.integer_scale,
+                            accugb::video::IntegerScale::Auto,
+                            "Auto",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings.integer_scale,
+                            accugb::video::IntegerScale::Off,
+                            "Off",
+                        );
+                    });
+            });
+            settings_row(ui, "Bezel:", scale, |ui| {
+                let options = [
+                    (accugb::video::Bezel::Off, "Off"),
+                    (accugb::video::Bezel::Minimal, "Minimal"),
+                    (accugb::video::Bezel::Full, "Full"),
+                ];
+                egui::ComboBox::from_id_salt("bezel")
+                    .width(SETTINGS_FIELD_WIDTH * scale)
+                    .selected_text(
+                        options
+                            .iter()
+                            .find(|(value, _)| *value == self.settings.bezel)
+                            .map_or("Off", |(_, label)| label),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (value, label) in options {
+                            ui.selectable_value(&mut self.settings.bezel, value, label);
+                        }
+                    });
+            });
         });
         if self.settings.enable_intro != prev_enable_intro
             || self.settings.fullscreen != prev_fullscreen
@@ -5116,15 +7244,14 @@ impl eframe::App for App {
         let mut cheat_add = false;
         let mut cheat_delete: Option<usize> = None;
         let mut cheat_import = false;
-        centered_dialog(
+        detached_window(
             &ctx,
-            "Cheats",
+            "show_cheats_window", "Cheats",
             &mut self.show_cheats_window,
             &mut self.center_cheats_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
+            |ui| {
+
             let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
             ui.set_min_size(egui::vec2(680.0 * scale, 0.0));
             if self.cheats_path.is_none() {
@@ -5229,6 +7356,641 @@ impl eframe::App for App {
         let mut debug_add_cheat: Option<usize> = None;
         let mut debug_disasm_pc = false;
         let mut debug_do_write: Option<u8> = None;
+        let mut tas_edit_cells: Vec<(u64, u8)> = Vec::new();
+        let mut tas_rewind = false;
+        let mut tas_start = false;
+        let mut tas_stop = false;
+        let mut tas_save = false;
+        let mut tas_save_as = false;
+        let mut tas_open = false;
+        let mut tas_reset = false;
+        let mut tas_power_cycle = false;
+        let mut tas_export_frames = false;
+        let mut tas_export_avi = false;
+        let mut tas_export_mp4 = false;
+        let mut tas_chapter: String = String::new();
+        let mut tas_subtitle: Option<(u64, u64, String)> = None;
+        let mut tas_create_branch: Option<String> = None;
+        let mut tas_switch_branch: Option<usize> = None;
+        let mut tas_delete_branch: Option<usize> = None;
+        if self.show_tas_window {
+            let tas_vp = egui::ViewportId::from_hash_of("show_tas_window");
+            let tas_state_id = egui::Id::new("tas_window_layout_key");
+            let tas_key = (self.movie.is_some(), self.tas_tab);
+            let prev_tas_key: Option<(bool, u8)> = ctx.data(|d| d.get_temp(tas_state_id));
+            if prev_tas_key != Some(tas_key) {
+                ctx.data_mut(|d| {
+                    d.insert_temp(tas_state_id, tas_key);
+                    d.remove::<egui::Vec2>(egui::Id::new("detached_window_size").with(tas_vp));
+                });
+            }
+            detached_window(
+                &ctx,
+                "show_tas_window", "TAS Movie",
+                &mut self.show_tas_window,
+                &mut self.center_tas_window,
+                cascade_offset,
+                |ui| {
+
+                let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+                let min_w = if self.movie.is_some() {
+                    680.0 * scale
+                } else {
+                    420.0 * scale
+                };
+                ui.set_min_size(egui::vec2(min_w, 0.0));
+                let row_gap = ui.spacing().item_spacing.x;
+                let has_emu = self.emu.is_some();
+                ui.horizontal(|ui| {
+                    let count = if self.movie.is_some() { 5.0 } else { 2.0 };
+                    let bw = ((ui.available_width() - row_gap * (count - 1.0)) / count).max(60.0);
+                    ui.add_enabled_ui(has_emu, |ui| {
+                        if ui.add(egui::Button::new("Record").min_size(egui::vec2(bw, 0.0))).clicked() {
+                            tas_start = true;
+                        }
+                        if ui.add(egui::Button::new("Open...").min_size(egui::vec2(bw, 0.0))).clicked() {
+                            tas_open = true;
+                        }
+                    });
+                    if self.movie.is_some() {
+                        if ui.add(egui::Button::new("Save").min_size(egui::vec2(bw, 0.0))).clicked() {
+                            tas_save = true;
+                        }
+                        if ui.add(egui::Button::new("Save As...").min_size(egui::vec2(bw, 0.0))).clicked() {
+                            tas_save_as = true;
+                        }
+                        if ui.add(egui::Button::new("Stop").min_size(egui::vec2(bw, 0.0))).clicked() {
+                            tas_stop = true;
+                        }
+                    }
+                });
+                if let Some(mv) = &self.movie {
+                    let total = mv.total_frames();
+                    let cur = if self.movie_read_only {
+                        mv.input_at_frame(self.movie_frame)
+                    } else {
+                        None
+                    };
+                    let byte = cur.unwrap_or_else(|| {
+                        self.emu
+                            .as_ref()
+                            .map(|e| e.bus.frame_input_byte())
+                            .unwrap_or(0)
+                    });
+                    let glyphs = ["R", "L", "U", "D", "A", "B", "S", "T"];
+                    let mut disp = String::new();
+                    for (i, g) in glyphs.iter().enumerate() {
+                        disp.push(if byte & (1 << i) != 0 { g.chars().next().unwrap_or('.') } else { '.' });
+                        disp.push(' ');
+                    }
+                    ui.label(format!(
+                        "F:{}/{}  RR:{}  Lag:{}  H:{}  |  {}",
+                        self.movie_frame,
+                        total,
+                        mv.rerecords,
+                        mv.lag_count(),
+                        mv.hashes.len(),
+                        disp.trim_end()
+                    ));
+                    ui.horizontal(|ui| {
+                        let bw = ((ui.available_width() - row_gap * 2.0) / 3.0).max(80.0);
+                        let ro = self.movie_read_only;
+                        if ui.add_sized([bw, 0.0], egui::Button::selectable(!ro, "Live (record)")).clicked() {
+                            self.movie_read_only = false;
+                        }
+                        if ui.add_sized([bw, 0.0], egui::Button::selectable(ro, "Read-only")).clicked() {
+                            self.movie_read_only = true;
+                        }
+                        if ui.add(egui::Button::new("Rewind").min_size(egui::vec2(bw, 0.0))).clicked() {
+                            tas_rewind = true;
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let tw = ((ui.available_width() - row_gap * 3.0) / 4.0).max(60.0);
+                        for (idx, label) in [
+                            (0u8, "Movie"),
+                            (1, "Input"),
+                            (2, "Branches"),
+                            (3, "Editor"),
+                        ] {
+                            let selected = self.tas_tab == idx;
+                            if ui.add_sized([tw, 0.0], egui::Button::selectable(selected, label)).clicked() {
+                                self.tas_tab = idx;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    match self.tas_tab {
+                        0 => {
+                            ui.horizontal(|ui| {
+                                ui.label("Author:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.movie_author_text)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                let bw = ((ui.available_width() - row_gap) / 2.0).max(100.0);
+                                if ui.add(egui::Button::new("Reset (event)").min_size(egui::vec2(bw, 0.0))).clicked() {
+                                    tas_reset = true;
+                                }
+                                if ui.add(egui::Button::new("Power Cycle (event)").min_size(egui::vec2(bw, 0.0))).clicked() {
+                                    tas_power_cycle = true;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Chapter:");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("Add").clicked() {
+                                        tas_chapter = self.movie_chapter_text.clone();
+                                        self.movie_chapter_text.clear();
+                                    }
+                                    ui.add_sized(
+                                        [ui.available_width(), ui.spacing().interact_size.y],
+                                        egui::TextEdit::singleline(&mut self.movie_chapter_text),
+                                    );
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Sub:");
+                                let num_w = 88.0 * scale;
+                                ui.add_sized(
+                                    [num_w, ui.spacing().interact_size.y],
+                                    egui::TextEdit::singleline(&mut self.movie_sub_start_text)
+                                        .hint_text("Start"),
+                                );
+                                ui.add_sized(
+                                    [num_w, ui.spacing().interact_size.y],
+                                    egui::TextEdit::singleline(&mut self.movie_sub_end_text)
+                                        .hint_text("End"),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("Add").clicked()
+                                        && !self.movie_sub_text.trim().is_empty()
+                                    {
+                                        let s = self
+                                            .movie_sub_start_text
+                                            .trim()
+                                            .parse::<u64>()
+                                            .unwrap_or(self.movie_frame);
+                                        let e = self
+                                            .movie_sub_end_text
+                                            .trim()
+                                            .parse::<u64>()
+                                            .unwrap_or(s + 120);
+                                        tas_subtitle =
+                                            Some((s, e, self.movie_sub_text.trim().to_owned()));
+                                        self.movie_sub_text.clear();
+                                    }
+                                    ui.add_sized(
+                                        [ui.available_width(), ui.spacing().interact_size.y],
+                                        egui::TextEdit::singleline(&mut self.movie_sub_text)
+                                            .hint_text("Subtitle text"),
+                                    );
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                let count = if self.avi_export_state.is_some() { 4.0 } else { 3.0 };
+                                let bw = ((ui.available_width() - row_gap * (count - 1.0)) / count).max(80.0);
+                                if ui.add(egui::Button::new("Export PNG").min_size(egui::vec2(bw, 0.0))).clicked() {
+                                    tas_export_frames = true;
+                                }
+                                if ui.add(egui::Button::new("Export AVI").min_size(egui::vec2(bw, 0.0))).clicked() {
+                                    tas_export_avi = true;
+                                }
+                                if ui.add(egui::Button::new("Export MP4").min_size(egui::vec2(bw, 0.0))).clicked() {
+                                    tas_export_mp4 = true;
+                                }
+                                if let Some(state) = &self.avi_export_state {
+                                    if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(bw, 0.0))).clicked() {
+                                        if let Ok(p) = state.lock() {
+                                            p.cancel.store(true, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                let mut skip = self.settings.skip_lag_frames;
+                                if ui.checkbox(&mut skip, "Skip lag frames").changed() {
+                                    self.settings.skip_lag_frames = skip;
+                                    save_settings(&self.settings);
+                                }
+                                let mut hud = self.settings.show_tas_hud;
+                                if ui.checkbox(&mut hud, "On-Screen HUD").changed() {
+                                    self.settings.show_tas_hud = hud;
+                                    save_settings(&self.settings);
+                                }
+                            });
+                            if let Some(p) = &self.movie_path {
+                                ui.label(format!("File: {}", p.display()));
+                            }
+                        }
+                        1 => {
+                            let names = ["R", "L", "U", "D", "A", "B", "Sel", "Start"];
+                            ui.label("Autofire (before recording):");
+                            ui.horizontal(|ui| {
+                                for (i, n) in names.iter().enumerate() {
+                                    let mut on = self.settings.autofire_bits & (1 << i) != 0;
+                                    if ui.checkbox(&mut on, *n).changed() {
+                                        if on {
+                                            self.settings.autofire_bits |= 1 << i;
+                                        } else {
+                                            self.settings.autofire_bits &= !(1 << i);
+                                        }
+                                        save_settings(&self.settings);
+                                    }
+                                }
+                            });
+                            let mut period = self.settings.autofire_period as f32;
+                            if ui
+                                .add(egui::Slider::new(&mut period, 1.0..=20.0).text("period"))
+                                .changed()
+                            {
+                                self.settings.autofire_period = period.round() as u32;
+                                save_settings(&self.settings);
+                            }
+                            ui.label("Auto-hold:");
+                            ui.horizontal(|ui| {
+                                for (i, n) in names.iter().enumerate() {
+                                    let mut on = self.settings.autohold_bits & (1 << i) != 0;
+                                    if ui.checkbox(&mut on, *n).changed() {
+                                        if on {
+                                            self.settings.autohold_bits |= 1 << i;
+                                        } else {
+                                            self.settings.autohold_bits &= !(1 << i);
+                                        }
+                                        save_settings(&self.settings);
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            ui.label("Macros:");
+                            ui.horizontal(|ui| {
+                                let name_w = 140.0 * scale;
+                                ui.add_sized(
+                                    [name_w, ui.spacing().interact_size.y],
+                                    egui::TextEdit::singleline(&mut self.macro_name_text)
+                                        .hint_text("Name"),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("Add").clicked() {
+                                        let seq = parse_macro_sequence(&self.macro_seq_text);
+                                        if !seq.is_empty() {
+                                            let name = if self.macro_name_text.trim().is_empty() {
+                                                format!("Macro {}", self.tas_macros.len() + 1)
+                                            } else {
+                                                self.macro_name_text.trim().to_owned()
+                                            };
+                                            self.tas_macros.push(TasMacro {
+                                                name,
+                                                sequence: seq,
+                                            });
+                                            save_tas_macros(&self.tas_macros);
+                                            self.macro_name_text.clear();
+                                            self.macro_seq_text.clear();
+                                        }
+                                    }
+                                    ui.add_sized(
+                                        [ui.available_width(), ui.spacing().interact_size.y],
+                                        egui::TextEdit::singleline(&mut self.macro_seq_text)
+                                            .hint_text("A, R+A, ., B"),
+                                    );
+                                });
+                            });
+                            let mut remove_macro: Option<usize> = None;
+                            egui::ScrollArea::vertical()
+                                .id_salt("tas_macros_scroll")
+                                .max_height(120.0 * scale)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (idx, m) in self.tas_macros.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("{} ({}f)", m.name, m.sequence.len()));
+                                            if ui.button("Play").clicked() {
+                                                self.macro_playing = Some((idx, 0));
+                                            }
+                                            if ui.button("X").clicked() {
+                                                remove_macro = Some(idx);
+                                            }
+                                        });
+                                    }
+                                });
+                            if let Some(idx) = remove_macro {
+                                self.tas_macros.remove(idx);
+                                save_tas_macros(&self.tas_macros);
+                                self.macro_playing = None;
+                            }
+                        }
+                        2 => {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("New Branch").clicked() {
+                                        let name = if self.branch_name_text.trim().is_empty() {
+                                            format!("Branch {}", self.next_branch_id)
+                                        } else {
+                                            self.branch_name_text.trim().to_owned()
+                                        };
+                                        tas_create_branch = Some(name);
+                                        self.branch_name_text.clear();
+                                    }
+                                    ui.add_sized(
+                                        [ui.available_width(), ui.spacing().interact_size.y],
+                                        egui::TextEdit::singleline(&mut self.branch_name_text)
+                                            .hint_text("Branch name"),
+                                    );
+                                });
+                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt("tas_branches_scroll")
+                                .max_height(200.0 * scale)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    if self.tas_branches.is_empty() {
+                                        ui.label("No branches yet.");
+                                    } else {
+                                        let branches = &self.tas_branches;
+                                        let active = self.active_branch;
+                                        for b in branches {
+                                            let mut depth = 0usize;
+                                            let mut cur = b.parent;
+                                            while let Some(pid) = cur {
+                                                depth += 1;
+                                                if depth > 8 {
+                                                    break;
+                                                }
+                                                cur = branches
+                                                    .iter()
+                                                    .find(|x| x.id == pid)
+                                                    .and_then(|x| x.parent);
+                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(depth as f32 * 14.0 * scale);
+                                                let lbl = format!(
+                                                    "{} (F{} RR:{})",
+                                                    b.name, b.frame, b.rerecords
+                                                );
+                                                if ui
+                                                    .selectable_label(active == Some(b.id), lbl)
+                                                    .clicked()
+                                                {
+                                                    tas_switch_branch = Some(b.id);
+                                                }
+                                                if ui.button("X").clicked() {
+                                                    tas_delete_branch = Some(b.id);
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                        }
+                        _ => {
+                            ui.horizontal(|ui| {
+                                if ui.button("Prev Chapter").clicked() {
+                                    if let Some(f) = mv
+                                        .chapters()
+                                        .iter()
+                                        .map(|(fr, _)| *fr)
+                                        .filter(|fr| *fr < self.movie_frame)
+                                        .max()
+                                    {
+                                        self.movie_frame = f;
+                                        self.movie_alert =
+                                            Some(format!("Jumped to chapter at frame {}.", f));
+                                    }
+                                }
+                                if ui.button("Next Chapter").clicked() {
+                                    if let Some(f) = mv.frame_of_next_chapter(self.movie_frame) {
+                                        self.movie_frame = f;
+                                        self.movie_alert =
+                                            Some(format!("Jumped to chapter at frame {}.", f));
+                                    }
+                                }
+                                let mut scrub = self.movie_frame as f32;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut scrub, 0.0..=(total as f32))
+                                            .text("scrub"),
+                                    )
+                                    .changed()
+                                {
+                                    self.movie_frame = scrub.round() as u64;
+                                }
+                            });
+                            egui::ScrollArea::both()
+                                .id_salt("tas_editor")
+                                .max_width(640.0 * scale)
+                                .max_height(220.0 * scale)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(600.0 * scale);
+                                    let cell_w = 14.0 * scale;
+                                    let cell_h = 14.0 * scale;
+                                    let frames_per_row = 40usize;
+                                    let total = mv.total_frames() as usize;
+                                    let rows = (total + frames_per_row - 1) / frames_per_row;
+                                    let painting = ui.input(|i| i.pointer.primary_down());
+                                    let btn_names =
+                                        ["R", "L", "U", "D", "A", "B", "Sel", "Sta"];
+                                    for bit in 0..8usize {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("{:>4} ", btn_names[bit]));
+                                            for r in 0..rows.min(120) {
+                                                for c in 0..frames_per_row {
+                                                    let f = (r * frames_per_row + c) as u64;
+                                                    let (rect, resp) = ui.allocate_exact_size(
+                                                        egui::vec2(cell_w, cell_h),
+                                                        egui::Sense::click_and_drag(),
+                                                    );
+                                                    let byte = mv.input_at_frame(f).unwrap_or(0);
+                                                    let on = byte & (1 << bit) != 0;
+                                                    if resp.clicked()
+                                                        || (painting && resp.hovered())
+                                                    {
+                                                        tas_edit_cells.push((f, bit as u8));
+                                                    }
+                                                    let col = if on {
+                                                        egui::Color32::from_rgb(50, 120, 60)
+                                                    } else if mv.is_lag(f) {
+                                                        egui::Color32::from_rgb(120, 70, 20)
+                                                    } else {
+                                                        egui::Color32::from_gray(55)
+                                                    };
+                                                    ui.painter().rect_filled(
+                                                        rect,
+                                                        egui::CornerRadius::same(1),
+                                                        col,
+                                                    );
+                                                    if f == self.movie_frame {
+                                                        ui.painter().rect_stroke(
+                                                            rect,
+                                                            egui::CornerRadius::same(1),
+                                                            egui::Stroke::new(
+                                                                1.0,
+                                                                egui::Color32::WHITE,
+                                                            ),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if rows > 120 {
+                                        ui.label("... (editor shows first 4800 frames)");
+                                    }
+                                });
+                        }
+                    }
+                } else {
+                    ui.label("No movie loaded or recording.");
+                }
+                if let Some(alert) = &self.movie_alert {
+                    ui.add_space(6.0);
+                    ui.label(alert.clone());
+                }
+            });
+        }
+        if let Some(state) = self.avi_export_state.clone() {
+            if let Ok(p) = state.lock() {
+                self.movie_alert = Some(p.message.clone());
+                if p.finished {
+                    self.avi_export_state = None;
+                }
+            }
+        }
+        if tas_start {
+            self.movie_start_record();
+        }
+        if tas_open {
+            self.movie_open();
+        }
+        if tas_save {
+            self.movie_save();
+        }
+        if tas_save_as {
+            self.movie_save_as();
+        }
+        if tas_reset {
+            self.movie_reset();
+        }
+        if tas_power_cycle {
+            self.movie_power_cycle();
+        }
+        if !tas_chapter.is_empty() {
+            if let Some(mv) = &mut self.movie {
+                mv.push_chapter(tas_chapter);
+            }
+        }
+        if let Some((start, end, text)) = tas_subtitle {
+            if let Some(mv) = &mut self.movie {
+                mv.push_subtitle(start, end, text);
+                self.movie_alert = Some(format!("Added subtitle for frames {}-{}.", start, end));
+            }
+        }
+        if let Some(name) = tas_create_branch {
+            if let (Some(emu), Some(mv)) = (&self.emu, &self.movie) {
+                let id = self.next_branch_id;
+                self.next_branch_id += 1;
+                let snapshot_bytes = emu.bus.snapshot_bytes(&emu.cpu);
+                self.tas_branches.push(TasBranch {
+                    id,
+                    parent: self.active_branch,
+                    name,
+                    frame: self.movie_frame,
+                    rerecords: mv.rerecords,
+                    snapshot_bytes,
+                    movie: mv.clone(),
+                });
+                self.active_branch = Some(id);
+                if let Some(rp) = &self.rom_path {
+                    save_tas_branches(
+                        &branches_path(rp, &self.settings.savestates_directory),
+                        &self.tas_branches,
+                        self.active_branch,
+                        self.next_branch_id,
+                    );
+                }
+                self.movie_alert = Some(format!("Created branch #{} at frame {}.", id, self.movie_frame));
+            }
+        }
+        if let Some(id) = tas_switch_branch {
+            if let Some(b) = self.tas_branches.iter().find(|b| b.id == id).cloned() {
+                if let Some(emu) = &mut self.emu {
+                    if emu.bus.restore_snapshot_bytes(&mut emu.cpu, &b.snapshot_bytes) {
+                        self.movie = Some(b.movie);
+                        self.movie_frame = b.frame;
+                        self.active_branch = Some(id);
+                        self.video_dirty = true;
+                        self.movie_alert = Some(format!("Switched to branch '{}' at frame {}.", b.name, b.frame));
+                    }
+                }
+            }
+        }
+        if let Some(id) = tas_delete_branch {
+            self.tas_branches.retain(|b| b.id != id);
+            if self.active_branch == Some(id) {
+                self.active_branch = None;
+            }
+            if let Some(rp) = &self.rom_path {
+                save_tas_branches(
+                    &branches_path(rp, &self.settings.savestates_directory),
+                    &self.tas_branches,
+                    self.active_branch,
+                    self.next_branch_id,
+                );
+            }
+        }
+        if tas_export_frames {
+            self.movie_export_frames();
+        }
+        if tas_export_avi {
+            self.movie_export_avi(false);
+        }
+        if tas_export_mp4 {
+            self.movie_export_avi(true);
+        }
+        if tas_stop {
+            self.movie_stop();
+        }
+        if tas_rewind {
+            if let Some(bytes) = self.rewind_states.pop_back() {
+                if let Some(emu) = &mut self.emu {
+                    emu.bus.restore_snapshot_bytes(&mut emu.cpu, &bytes);
+                    self.paused = true;
+                    self.video_dirty = true;
+                    self.rewind_last_presented = self.presented_frames;
+                }
+            }
+        }
+        if !tas_edit_cells.is_empty() {
+            if let Some(mv) = &mut self.movie {
+                for (frame, bit) in tas_edit_cells {
+                    if frame >= mv.total_frames() {
+                        let pad = frame - mv.total_frames();
+                        for _ in 0..pad {
+                            mv.push_input(0);
+                        }
+                    }
+                    let mut rem = frame;
+                    for seg in mv.segments.iter_mut() {
+                        if let accugb::movie::Segment::Inputs(v) = seg {
+                            if rem < v.len() as u64 {
+                                v[rem as usize] ^= 1 << bit;
+                                break;
+                            }
+                            rem -= v.len() as u64;
+                        }
+                    }
+                }
+                if !self.movie_read_only {
+                    self.movie_read_only = true;
+                    self.movie_alert = Some(
+                        "Movie edited in the editor; switched to read-only to protect the edit."
+                            .to_string(),
+                    );
+                }
+            }
+        }
         let mut debug_add_watch = false;
         let mut debug_del_watch: Option<usize> = None;
         let mut debug_select_addr: Option<u16> = None;
@@ -5236,15 +7998,14 @@ impl eframe::App for App {
         let mut debug_disasm_goto: Option<u16> = None;
         let mut debug_disasm_setpc: Option<u16> = None;
         let mut debug_filter: Option<bool> = None;
-        centered_dialog(
+        detached_window(
             &ctx,
-            "Memory Viewer",
+            "show_debug_window", "Memory Viewer",
             &mut self.show_debug_window,
             &mut self.center_debug_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
+            |ui| {
+
             let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
             ui.set_min_size(egui::vec2(920.0 * scale, 0.0));
             if self.emu.is_none() {
@@ -5636,15 +8397,14 @@ impl eframe::App for App {
             }
         }
 
-        centered_dialog(
+        detached_window(
             &ctx,
-            "Disassembler",
+            "show_disasm_window", "Disassembler",
             &mut self.show_disasm_window,
             &mut self.center_disasm_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
+            |ui| {
+
             let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
             ui.set_min_size(egui::vec2(680.0 * scale, 0.0));
             if self.emu.is_none() {
@@ -5755,15 +8515,14 @@ impl eframe::App for App {
             }
         }
 
-        centered_dialog(
+        detached_window(
             &ctx,
-            "PPU Viewer",
+            "show_ppu_window", "PPU Viewer",
             &mut self.show_ppu_window,
             &mut self.center_ppu_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
+            |ui| {
+
             let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
             ui.set_min_size(egui::vec2(680.0 * scale, 0.0));
             if self.emu.is_none() {
@@ -5797,6 +8556,21 @@ impl eframe::App for App {
                     "Banks R:{} V:{} W:{} S:{}",
                     rom_bank, vram_bank, wram_bank, sram_bank
                 ));
+                if let Some(emu) = &self.emu {
+                    let (dbg_bg, dbg_obj) = emu.bus.debug_layers();
+                    let mut d_bg = dbg_bg;
+                    let mut d_obj = dbg_obj;
+                    if ui.checkbox(&mut d_bg, "Disable BG layer (debug)").changed() {
+                        if let Some(e) = &mut self.emu {
+                            e.bus.set_debug_layers(d_bg, d_obj);
+                        }
+                    }
+                    if ui.checkbox(&mut d_obj, "Disable OBJ layer (debug)").changed() {
+                        if let Some(e) = &mut self.emu {
+                            e.bus.set_debug_layers(d_bg, d_obj);
+                        }
+                    }
+                }
             });
             if let Some(emu) = &self.emu {
                 let bus = &emu.bus;
@@ -5931,18 +8705,669 @@ impl eframe::App for App {
             }
         });
 
+        let mut rs_do_search = false;
+        let mut rs_do_reset = false;
+        let mut rs_do_undo = false;
+        let mut rs_do_elim = false;
+        let mut rs_add_watch: Option<(u16, u8, bool, bool)> = None;
+        let mut rs_add_cheat: Option<(u16, u8)> = None;
+        detached_window(
+            &ctx,
+            "show_ram_search_window",
+            "RAM Search",
+            &mut self.show_ram_search_window,
+            &mut self.center_ram_search_window,
+            cascade_offset,
+            |ui| {
+                let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+                ui.set_min_size(egui::vec2(640.0 * scale, 0.0));
+                if self.emu.is_none() {
+                    ui.label("No ROM loaded.");
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Domain:");
+                    egui::ComboBox::from_id_salt("rs_domain")
+                        .selected_text(match self.ram_search.domain {
+                            accugb::ram_search::SearchDomain::AllRam => "All RAM",
+                            accugb::ram_search::SearchDomain::Wram => "WRAM (C000-DFFF)",
+                            accugb::ram_search::SearchDomain::Sram => "SRAM (A000-BFFF)",
+                            accugb::ram_search::SearchDomain::Hram => "HRAM (FF80-FFFE)",
+                            accugb::ram_search::SearchDomain::AllWithRom => "All + ROM",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.ram_search.domain,
+                                accugb::ram_search::SearchDomain::AllRam,
+                                "All RAM",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.domain,
+                                accugb::ram_search::SearchDomain::Wram,
+                                "WRAM (C000-DFFF)",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.domain,
+                                accugb::ram_search::SearchDomain::Sram,
+                                "SRAM (A000-BFFF)",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.domain,
+                                accugb::ram_search::SearchDomain::Hram,
+                                "HRAM (FF80-FFFE)",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.domain,
+                                accugb::ram_search::SearchDomain::AllWithRom,
+                                "All + ROM",
+                            );
+                        });
+                    ui.label("Size:");
+                    for (sz, lbl) in [(1u8, "1B"), (2, "2B"), (4, "4B")] {
+                        ui.selectable_value(&mut self.ram_search.size, sz, lbl);
+                    }
+                    ui.label("Type:");
+                    ui.selectable_value(
+                        &mut self.ram_search.value_type,
+                        accugb::ram_search::ValueType::Unsigned,
+                        "Uns",
+                    );
+                    ui.selectable_value(
+                        &mut self.ram_search.value_type,
+                        accugb::ram_search::ValueType::Signed,
+                        "Sgn",
+                    );
+                    ui.selectable_value(
+                        &mut self.ram_search.value_type,
+                        accugb::ram_search::ValueType::Hex,
+                        "Hex",
+                    );
+                    ui.checkbox(&mut self.ram_search.aligned, "Aligned");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Compare to:");
+                    egui::ComboBox::from_id_salt("rs_compare_to")
+                        .selected_text(match self.ram_search.compare_to {
+                            accugb::ram_search::CompareTo::Previous => "Previous Value",
+                            accugb::ram_search::CompareTo::SpecificValue => "Specific Value",
+                            accugb::ram_search::CompareTo::SpecificAddress => "Specific Address",
+                            accugb::ram_search::CompareTo::Changes => "Number of Changes",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.ram_search.compare_to,
+                                accugb::ram_search::CompareTo::Previous,
+                                "Previous Value",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.compare_to,
+                                accugb::ram_search::CompareTo::SpecificValue,
+                                "Specific Value",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.compare_to,
+                                accugb::ram_search::CompareTo::SpecificAddress,
+                                "Specific Address",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.compare_to,
+                                accugb::ram_search::CompareTo::Changes,
+                                "Number of Changes",
+                            );
+                        });
+                    ui.label("Op:");
+                    egui::ComboBox::from_id_salt("rs_op")
+                        .selected_text(match self.ram_search.op {
+                            accugb::ram_search::CompareOp::Equal => "==",
+                            accugb::ram_search::CompareOp::NotEqual => "!=",
+                            accugb::ram_search::CompareOp::Less => "<",
+                            accugb::ram_search::CompareOp::Greater => ">",
+                            accugb::ram_search::CompareOp::LessOrEqual => "<=",
+                            accugb::ram_search::CompareOp::GreaterOrEqual => ">=",
+                            accugb::ram_search::CompareOp::DiffBy => "Diff by",
+                            accugb::ram_search::CompareOp::ModBy => "Mod by",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.ram_search.op,
+                                accugb::ram_search::CompareOp::Equal,
+                                "==",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.op,
+                                accugb::ram_search::CompareOp::NotEqual,
+                                "!=",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.op,
+                                accugb::ram_search::CompareOp::Less,
+                                "<",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.op,
+                                accugb::ram_search::CompareOp::Greater,
+                                ">",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.op,
+                                accugb::ram_search::CompareOp::LessOrEqual,
+                                "<=",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.op,
+                                accugb::ram_search::CompareOp::GreaterOrEqual,
+                                ">=",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.op,
+                                accugb::ram_search::CompareOp::DiffBy,
+                                "Diff by",
+                            );
+                            ui.selectable_value(
+                                &mut self.ram_search.op,
+                                accugb::ram_search::CompareOp::ModBy,
+                                "Mod by",
+                            );
+                        });
+                    if self.ram_search.compare_to != accugb::ram_search::CompareTo::Previous {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ram_search.value_text)
+                                .desired_width(90.0 * scale)
+                                .hint_text("Value"),
+                        );
+                    }
+                    if matches!(
+                        self.ram_search.op,
+                        accugb::ram_search::CompareOp::DiffBy
+                            | accugb::ram_search::CompareOp::ModBy
+                    ) {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ram_search.param_text)
+                                .desired_width(70.0 * scale)
+                                .hint_text("Param"),
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Search").clicked() {
+                        rs_do_search = true;
+                    }
+                    if ui.button("Reset").clicked() {
+                        rs_do_reset = true;
+                    }
+                    if ui
+                        .add_enabled(self.ram_search.can_undo(), egui::Button::new("Undo"))
+                        .clicked()
+                    {
+                        rs_do_undo = true;
+                    }
+                    if ui
+                        .add_enabled(self.ram_search.selected.is_some(), egui::Button::new("Eliminate"))
+                        .clicked()
+                    {
+                        rs_do_elim = true;
+                    }
+                    if ui
+                        .add_enabled(self.ram_search.selected.is_some(), egui::Button::new("Add Watch"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.ram_search.selected {
+                            if let Some(c) = self.ram_search.candidates.get(idx) {
+                                rs_add_watch = Some((
+                                    c.addr,
+                                    self.ram_search.size,
+                                    self.ram_search.value_type
+                                        == accugb::ram_search::ValueType::Signed,
+                                    self.ram_search.value_type
+                                        == accugb::ram_search::ValueType::Hex,
+                                ));
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(self.ram_search.selected.is_some(), egui::Button::new("Add Cheat"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.ram_search.selected {
+                            if let Some(c) = self.ram_search.candidates.get(idx) {
+                                rs_add_cheat = Some((c.addr, (c.cur & 0xFF) as u8));
+                            }
+                        }
+                    }
+                    ui.checkbox(&mut self.ram_search.auto_search, "Auto-search");
+                });
+                if !self.ram_search.note.is_empty() {
+                    ui.label(&self.ram_search.note);
+                }
+                ui.separator();
+                ui.label(format!(
+                    "{:<8} {:<12} {:<12} {}",
+                    "Addr", "Value", "Previous", "Changes"
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(260.0 * scale)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let shown = self.ram_search.candidates.len().min(500);
+                        for idx in 0..shown {
+                            let c = &self.ram_search.candidates[idx];
+                            let line = format!(
+                                "{:04X}     {:<12} {:<12} {}",
+                                c.addr,
+                                self.ram_search.format_value(c.cur),
+                                self.ram_search.format_value(c.prev),
+                                c.changes
+                            );
+                            if ui
+                                .selectable_label(self.ram_search.selected == Some(idx), line)
+                                .clicked()
+                            {
+                                self.ram_search.selected = Some(idx);
+                            }
+                        }
+                        if self.ram_search.candidates.len() > 500 {
+                            ui.label(format!(
+                                "... and {} more results",
+                                self.ram_search.candidates.len() - 500
+                            ));
+                        }
+                    });
+            },
+        );
+        if rs_do_reset {
+            if let Some(emu) = &self.emu {
+                let bus = &emu.bus;
+                let rom_bank = self.debug_rom_bank;
+                let vram_bank = bus.debug_vram_bank();
+                let wram_bank = bus.debug_wram_bank();
+                let sram_bank = bus.debug_ram_bank();
+                self.ram_search.reset(|a| bus.debug_read(a, rom_bank, vram_bank, wram_bank, sram_bank));
+            }
+        }
+        if rs_do_search {
+            if let Some(emu) = &self.emu {
+                let bus = &emu.bus;
+                let rom_bank = self.debug_rom_bank;
+                let vram_bank = bus.debug_vram_bank();
+                let wram_bank = bus.debug_wram_bank();
+                let sram_bank = bus.debug_ram_bank();
+                self.ram_search.search(|a| bus.debug_read(a, rom_bank, vram_bank, wram_bank, sram_bank));
+            }
+        }
+        if rs_do_undo {
+            self.ram_search.undo();
+        }
+        if rs_do_elim {
+            self.ram_search.eliminate_selected();
+        }
+        if let Some((addr, size, signed, hex)) = rs_add_watch {
+            self.ram_watch.add_from_search(addr, size, signed, hex);
+            self.show_ram_watch_window = true;
+        }
+        if let Some((addr, val)) = rs_add_cheat {
+            let code = format!("01{:02X}{:02X}{:02X}", val, addr & 0xFF, addr >> 8);
+            self.cheats.push(CheatEntry {
+                name: format!("RAM {:04X}", addr),
+                code,
+                enabled: true,
+            });
+            self.save_cheats_sidecar();
+            self.show_cheats_window = true;
+        }
+
+        let mut rw_open = false;
+        let mut rw_save = false;
+        let mut rw_save_as = false;
+        let mut rw_append = false;
+        let mut rw_add_cheat: Option<(u16, u8, String)> = None;
+        detached_window(
+            &ctx,
+            "show_ram_watch_window",
+            "RAM Watch",
+            &mut self.show_ram_watch_window,
+            &mut self.center_ram_watch_window,
+            cascade_offset,
+            |ui| {
+                let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+                ui.set_min_size(egui::vec2(560.0 * scale, 0.0));
+                ui.horizontal(|ui| {
+                    if ui.button("New List").clicked() {
+                        self.ram_watch.entries.clear();
+                        self.ram_watch.selected = None;
+                        self.ram_watch.file_path = None;
+                        self.ram_watch.editing = false;
+                    }
+                    if ui.button("Open...").clicked() {
+                        rw_open = true;
+                    }
+                    if ui.button("Save").clicked() {
+                        rw_save = true;
+                    }
+                    if ui.button("Save As...").clicked() {
+                        rw_save_as = true;
+                    }
+                    if ui.button("Append...").clicked() {
+                        rw_append = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("New").clicked() {
+                        self.ram_watch.start_new();
+                    }
+                    if ui
+                        .add_enabled(self.ram_watch.selected.is_some(), egui::Button::new("Edit"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.ram_watch.selected {
+                            self.ram_watch.start_edit(idx);
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.ram_watch.selected.is_some(),
+                            egui::Button::new("Duplicate"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(idx) = self.ram_watch.selected {
+                            if let Some(e) = self.ram_watch.entries.get(idx).cloned() {
+                                self.ram_watch.entries.insert(idx + 1, e);
+                                self.ram_watch.selected = Some(idx + 1);
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.ram_watch.selected.is_some(),
+                            egui::Button::new("Remove"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(idx) = self.ram_watch.selected {
+                            if idx < self.ram_watch.entries.len() {
+                                self.ram_watch.entries.remove(idx);
+                                if self.ram_watch.entries.is_empty() {
+                                    self.ram_watch.selected = None;
+                                } else if idx >= self.ram_watch.entries.len() {
+                                    self.ram_watch.selected = Some(self.ram_watch.entries.len() - 1);
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Separator").clicked() {
+                        self.ram_watch.entries.push(accugb::ram_watch::RamWatchEntry {
+                            name: "---".to_owned(),
+                            addr: 0,
+                            size: 1,
+                            signed: false,
+                            hex: false,
+                            is_sep: true,
+                            val: 0,
+                        });
+                    }
+                    if ui
+                        .add_enabled(
+                            self.ram_watch.selected.map_or(false, |i| i > 0),
+                            egui::Button::new("Up"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(idx) = self.ram_watch.selected {
+                            self.ram_watch.entries.swap(idx, idx - 1);
+                            self.ram_watch.selected = Some(idx - 1);
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.ram_watch
+                                .selected
+                                .map_or(false, |i| i + 1 < self.ram_watch.entries.len()),
+                            egui::Button::new("Down"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(idx) = self.ram_watch.selected {
+                            self.ram_watch.entries.swap(idx, idx + 1);
+                            self.ram_watch.selected = Some(idx + 1);
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.ram_watch.selected.is_some(),
+                            egui::Button::new("Add Cheat"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(idx) = self.ram_watch.selected {
+                            if let Some(e) = self.ram_watch.entries.get(idx) {
+                                if !e.is_sep {
+                                    rw_add_cheat =
+                                        Some((e.addr, (e.val & 0xFF) as u8, e.name.clone()));
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                ui.label(format!("{:<8} {:<12} {}", "Addr", "Value", "Notes"));
+                egui::ScrollArea::vertical()
+                    .max_height(240.0 * scale)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for idx in 0..self.ram_watch.entries.len() {
+                            let e = &self.ram_watch.entries[idx];
+                            let line = if e.is_sep {
+                                format!("--- {} ---", e.name)
+                            } else {
+                                format!(
+                                    "{:04X}     {:<12} {}",
+                                    e.addr,
+                                    e.format_value(),
+                                    e.name
+                                )
+                            };
+                            if ui
+                                .selectable_label(self.ram_watch.selected == Some(idx), line)
+                                .clicked()
+                            {
+                                self.ram_watch.selected = Some(idx);
+                            }
+                        }
+                    });
+                if self.ram_watch.editing {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Addr:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ram_watch.edit_addr)
+                                .desired_width(70.0 * scale),
+                        );
+                        ui.label("Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ram_watch.edit_name)
+                                .desired_width(180.0 * scale),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Size:");
+                        for (sz, lbl) in [(1u8, "1B"), (2, "2B"), (4, "4B")] {
+                            ui.selectable_value(&mut self.ram_watch.edit_size, sz, lbl);
+                        }
+                        let mut fmt = if self.ram_watch.edit_hex {
+                            2u8
+                        } else if self.ram_watch.edit_signed {
+                            1
+                        } else {
+                            0
+                        };
+                        ui.label("Format:");
+                        ui.selectable_value(&mut fmt, 0, "Unsigned");
+                        ui.selectable_value(&mut fmt, 1, "Signed");
+                        ui.selectable_value(&mut fmt, 2, "Hex");
+                        self.ram_watch.edit_signed = fmt == 1;
+                        self.ram_watch.edit_hex = fmt == 2;
+                        if ui.button("Save").clicked() {
+                            self.ram_watch.commit_edit();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.ram_watch.editing = false;
+                        }
+                    });
+                }
+                if !self.ram_watch.note.is_empty() {
+                    ui.label(&self.ram_watch.note);
+                }
+            },
+        );
+        if rw_open {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Open RAM Watch")
+                .add_filter("Watch List", &["wch", "txt"])
+                .pick_file()
+            {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    self.ram_watch.entries = accugb::ram_watch::RamWatchState::parse_wch_text(&text);
+                    self.ram_watch.file_path = Some(path);
+                    self.ram_watch.selected = None;
+                }
+            }
+        }
+        if rw_append {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Append RAM Watch")
+                .add_filter("Watch List", &["wch", "txt"])
+                .pick_file()
+            {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    self.ram_watch
+                        .entries
+                        .extend(accugb::ram_watch::RamWatchState::parse_wch_text(&text));
+                }
+            }
+        }
+        if rw_save || rw_save_as {
+            let target = if rw_save_as || self.ram_watch.file_path.is_none() {
+                rfd::FileDialog::new()
+                    .set_title("Save RAM Watch")
+                    .add_filter("Watch List", &["wch", "txt"])
+                    .save_file()
+            } else {
+                self.ram_watch.file_path.clone()
+            };
+            if let Some(path) = target {
+                if fs::write(&path, self.ram_watch.to_wch_text()).is_ok() {
+                    self.ram_watch.file_path = Some(path);
+                    self.ram_watch.note = "Saved watch list".to_owned();
+                }
+            }
+        }
+        if let Some((addr, val, name)) = rw_add_cheat {
+            let code = format!("01{:02X}{:02X}{:02X}", val, addr & 0xFF, addr >> 8);
+            self.cheats.push(CheatEntry {
+                name: if name.is_empty() {
+                    format!("RAM {:04X}", addr)
+                } else {
+                    name
+                },
+                code,
+                enabled: true,
+            });
+            self.save_cheats_sidecar();
+            self.show_cheats_window = true;
+        }
+
+        let mut script_open = false;
+        let mut script_save = false;
+        detached_window(
+            &ctx,
+            "show_script_window",
+            "Lua Script",
+            &mut self.show_script_window,
+            &mut self.center_script_window,
+            cascade_offset,
+            |ui| {
+                let scale = self.ui_font_size / BASE_UI_FONT_SIZE;
+                ui.set_min_size(egui::vec2(520.0 * scale, 0.0));
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(if self.tas_script.running {
+                            "Restart"
+                        } else {
+                            "Run"
+                        })
+                        .clicked()
+                    {
+                        self.tas_script.compile_and_start();
+                    }
+                    if ui
+                        .add_enabled(self.tas_script.running, egui::Button::new("Stop"))
+                        .clicked()
+                    {
+                        self.tas_script.stop();
+                    }
+                    if ui.button("Open...").clicked() {
+                        script_open = true;
+                    }
+                    if ui.button("Save...").clicked() {
+                        script_save = true;
+                    }
+                });
+                ui.label("API: emu.framecount(), emu.lagcount(), memory.readbyte/readword/writebyte, joypad.get/set, gui.text/rect, print");
+                egui::ScrollArea::vertical()
+                    .id_salt("lua_source_scroll")
+                    .max_height(220.0 * scale)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.tas_script.source)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(12),
+                        );
+                    });
+                ui.separator();
+                ui.label("Output:");
+                egui::ScrollArea::vertical()
+                    .id_salt("lua_output_scroll")
+                    .max_height(100.0 * scale)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for line in &self.tas_script.output {
+                            ui.label(line);
+                        }
+                    });
+            },
+        );
+        if script_open {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Open Lua Script")
+                .add_filter("Lua Script", &["lua", "txt"])
+                .pick_file()
+            {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    self.tas_script.source = text;
+                }
+            }
+        }
+        if script_save {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Save Lua Script")
+                .add_filter("Lua Script", &["lua", "txt"])
+                .save_file()
+            {
+                let _ = fs::write(&path, &self.tas_script.source);
+            }
+        }
+
         let mut link_listen = false;
         let mut link_connect = false;
         let mut link_disconnect = false;
-        centered_dialog(
+        detached_window(
             &ctx,
-            "Link Cable",
+            "show_link_window", "Link Cable",
             &mut self.show_link_window,
             &mut self.center_link_window,
             cascade_offset,
-        )
-        .auto_sized()
-        .show(&ctx, |ui| {
+            |ui| {
+
             ui.horizontal(|ui| {
                 ui.label("IP:");
                 if ui
@@ -6025,19 +9450,21 @@ impl eframe::App for App {
 
         let mut confirm_yes = false;
         let mut confirm_no = false;
-        centered_dialog(
+        detached_window(
             &ctx,
-            "Confirm Exit",
+            "show_confirm_exit_window", "Confirm Exit",
             &mut self.show_confirm_exit_window,
             &mut self.center_confirm_exit_window,
             cascade_offset,
-        )
-        .show(&ctx, |ui| {
+            |ui| {
+
             ui.vertical_centered(|ui| {
                 ui.label("Are you sure you want to exit?");
                 ui.horizontal(|ui| {
                     let total_w = 90.0 * 2.0 + ui.spacing().item_spacing.x;
-                    ui.add_space(((ui.available_width() - total_w) / 2.0).max(0.0));
+                    if !ui.is_sizing_pass() {
+                        ui.add_space(((ui.available_width() - total_w) / 2.0).max(0.0));
+                    }
                     if ui
                         .add(egui::Button::new("Yes").min_size(egui::vec2(90.0, 36.0)))
                         .clicked()
@@ -6307,6 +9734,26 @@ fn load_settings() -> Settings {
             }
             ("frame_blend", "mgb") => settings.frame_blend = accugb::video::FrameBlend::Mgb,
             ("frame_blend", "off") => settings.frame_blend = accugb::video::FrameBlend::Off,
+            ("frame_blend", "dmg_panel") => {
+                settings.frame_blend = accugb::video::FrameBlend::DmgPanel
+            }
+            ("frame_blend", "ghosting") => {
+                settings.frame_blend = accugb::video::FrameBlend::Ghosting
+            }
+            ("lcd_grid", "off") => settings.lcd_grid = accugb::video::LcdGrid::Off,
+            ("lcd_grid", "subtle") => settings.lcd_grid = accugb::video::LcdGrid::Subtle,
+            ("lcd_grid", "strong") => settings.lcd_grid = accugb::video::LcdGrid::Strong,
+            ("lcd_grid", "dmg_matrix") => settings.lcd_grid = accugb::video::LcdGrid::DmgMatrix,
+            ("sharpen_percent", v) => {
+                if let Ok(n) = v.parse::<u32>() {
+                    settings.sharpen_percent = n.min(200);
+                }
+            }
+            ("integer_scale", "auto") => settings.integer_scale = accugb::video::IntegerScale::Auto,
+            ("integer_scale", "off") => settings.integer_scale = accugb::video::IntegerScale::Off,
+            ("bezel", "off") => settings.bezel = accugb::video::Bezel::Off,
+            ("bezel", "minimal") => settings.bezel = accugb::video::Bezel::Minimal,
+            ("bezel", "full") => settings.bezel = accugb::video::Bezel::Full,
             ("pixel_aspect_ratio", "8:7") => {
                 settings.pixel_aspect = accugb::video::PixelAspect::Ratio8To7
             }
@@ -6355,9 +9802,28 @@ fn load_settings() -> Settings {
             ("debug_profile", "false") => settings.debug_profile = false,
             ("speed", value) => {
                 if let Ok(v) = value.parse::<u32>() {
-                    settings.speed_percent = v.clamp(1, 1000);
+                    settings.speed_percent = v.clamp(1, 400);
                 }
             }
+            ("autofire_bits", v) => {
+                if let Ok(n) = v.parse::<u8>() {
+                    settings.autofire_bits = n;
+                }
+            }
+            ("autofire_period", v) => {
+                if let Ok(n) = v.parse::<u32>() {
+                    settings.autofire_period = n.clamp(1, 60);
+                }
+            }
+            ("autohold_bits", v) => {
+                if let Ok(n) = v.parse::<u8>() {
+                    settings.autohold_bits = n;
+                }
+            }
+            ("skip_lag_frames", "true") => settings.skip_lag_frames = true,
+            ("skip_lag_frames", "false") => settings.skip_lag_frames = false,
+            ("show_tas_hud", "true") => settings.show_tas_hud = true,
+            ("show_tas_hud", "false") => settings.show_tas_hud = false,
             ("borders_directory", value) => settings.borders_directory = value.to_owned(),
             ("gb_colors_file", value) => settings.gb_colors_file = value.to_owned(),
             ("gbc_lut_file", value) => settings.gbc_lut_file = value.to_owned(),
@@ -6453,6 +9919,23 @@ fn save_settings(settings: &Settings) {
         accugb::video::FrameBlend::Gbc => "gbc",
         accugb::video::FrameBlend::AutoLcd => "auto_lcd",
         accugb::video::FrameBlend::Mgb => "mgb",
+        accugb::video::FrameBlend::DmgPanel => "dmg_panel",
+        accugb::video::FrameBlend::Ghosting => "ghosting",
+    };
+    let lcd_grid = match settings.lcd_grid {
+        accugb::video::LcdGrid::Off => "off",
+        accugb::video::LcdGrid::Subtle => "subtle",
+        accugb::video::LcdGrid::Strong => "strong",
+        accugb::video::LcdGrid::DmgMatrix => "dmg_matrix",
+    };
+    let integer_scale = match settings.integer_scale {
+        accugb::video::IntegerScale::Auto => "auto",
+        accugb::video::IntegerScale::Off => "off",
+    };
+    let bezel = match settings.bezel {
+        accugb::video::Bezel::Off => "off",
+        accugb::video::Bezel::Minimal => "minimal",
+        accugb::video::Bezel::Full => "full",
     };
     let pixel_aspect_ratio = match settings.pixel_aspect {
         accugb::video::PixelAspect::Ratio1To1 => "1:1",
@@ -6487,11 +9970,15 @@ fn save_settings(settings: &Settings) {
         accugb::video::GbColors::Custom => "custom",
     };
     text.push_str(&format!(
-        "enable_intro={}\ndisable_sgb_colors={}\nsgb_border={}\nframe_blend={}\npixel_aspect_ratio={}\ngbc_lcd_colors={}\nborders={}\ngb_colors={}\nborders_directory={}\ngb_colors_file={}\ngbc_lut_file={}\n",
+        "enable_intro={}\ndisable_sgb_colors={}\nsgb_border={}\nframe_blend={}\nlcd_grid={}\nsharpen_percent={}\ninteger_scale={}\nbezel={}\npixel_aspect_ratio={}\ngbc_lcd_colors={}\nborders={}\ngb_colors={}\nborders_directory={}\ngb_colors_file={}\ngbc_lut_file={}\n",
         settings.enable_intro,
         settings.disable_sgb_colors,
         settings.sgb_border,
         frame_blend,
+        lcd_grid,
+        settings.sharpen_percent,
+        integer_scale,
+        bezel,
         pixel_aspect_ratio,
         gbc_lcd_colors,
         borders,
@@ -6501,6 +9988,11 @@ fn save_settings(settings: &Settings) {
         settings.gbc_lut_file,
     ));
     text.push_str(&format!("speed={}\n", settings.speed_percent));
+    text.push_str(&format!("autofire_bits={}\n", settings.autofire_bits));
+    text.push_str(&format!("autofire_period={}\n", settings.autofire_period));
+    text.push_str(&format!("autohold_bits={}\n", settings.autohold_bits));
+    text.push_str(&format!("skip_lag_frames={}\n", settings.skip_lag_frames));
+    text.push_str(&format!("show_tas_hud={}\n", settings.show_tas_hud));
     text.push_str(&format!("fullscreen={}\n", settings.fullscreen));
     text.push_str(&format!("debug_profile={}\n", settings.debug_profile));
     text.push_str(&format!("breakpoint_count={}\n", settings.breakpoints.len()));
@@ -6846,43 +10338,37 @@ fn install_input_poller(
         let focused = Arc::clone(focused);
         let input_bindings = Arc::clone(_input_bindings);
         let gamepad_state = Arc::clone(gamepad_state);
-        let calls = std::cell::Cell::new(0u64);
-        let cached = std::cell::Cell::new([false; 8]);
         let resolved = std::cell::RefCell::new((
             std::array::from_fn(|_| String::new()),
             [(0u8, 0u8); 8],
         ));
         move || {
-            calls.set(calls.get() + 1);
-            if calls.get() % 64 == 1 {
-                let mut states = if focused.load(Ordering::Relaxed) {
-                    match input_bindings.lock() {
-                        Ok(b) => {
-                            let mut cache = resolved.borrow_mut();
-                            if cache.0 != b[0] {
-                                cache.0 = b[0].clone();
-                                cache.1 = std::array::from_fn(|i| {
-                                    bindable_keys()
-                                        .iter()
-                                        .find(|d| d.id == b[0][i])
-                                        .map_or((0, 0), |d| (d.vk, d.vk_alt))
-                                });
-                            }
-                            keyboard_state::poll_vks(&cache.1)
+            let mut states = if focused.load(Ordering::Relaxed) {
+                match input_bindings.lock() {
+                    Ok(b) => {
+                        let mut cache = resolved.borrow_mut();
+                        if cache.0 != b[0] {
+                            cache.0 = b[0].clone();
+                            cache.1 = std::array::from_fn(|i| {
+                                bindable_keys()
+                                    .iter()
+                                    .find(|d| d.id == b[0][i])
+                                    .map_or((0, 0), |d| (d.vk, d.vk_alt))
+                            });
                         }
-                        Err(_) => [false; 8],
+                        keyboard_state::poll_vks(&cache.1)
                     }
-                } else {
-                    [false; 8]
-                };
-                if let Ok(g) = gamepad_state.lock() {
-                    for i in 0..8 {
-                        states[i] |= g[0].buttons[i];
-                    }
+                    Err(_) => [false; 8],
                 }
-                cached.set(states);
+            } else {
+                [false; 8]
+            };
+            if let Ok(g) = gamepad_state.lock() {
+                for i in 0..8 {
+                    states[i] |= g[0].buttons[i];
+                }
             }
-            cached.get()
+            states
         }
     }));
     #[cfg(not(windows))]
@@ -6997,6 +10483,10 @@ fn main() {
     let check_updates_on_startup = settings.check_updates_on_startup;
     let prof_on_init = std::env::var_os("ACCUGB_PROFILE").is_some() || settings.debug_profile;
     let fullscreen_init = settings.fullscreen;
+    let update_check_state = Arc::new(Mutex::new(UpdateCheckState::Idle));
+    if check_updates_on_startup {
+        spawn_update_check(Arc::clone(&update_check_state));
+    }
     let app = App {
         emu: None,
         sav_path: PathBuf::new(),
@@ -7023,11 +10513,14 @@ fn main() {
         recent_roms: load_recent_roms(),
         save_states: HashMap::new(),
         undo_snapshot: None,
+        undo_save: None,
         paused: false,
-        show_updates_window: check_updates_on_startup,
+        show_updates_window: false,
         show_about_window: false,
-        center_updates_window: check_updates_on_startup,
+        center_updates_window: false,
         center_about_window: false,
+        update_check_state,
+        update_check_auto_popup: check_updates_on_startup,
         show_general_window: false,
         show_directories_window: false,
         show_input_window: false,
@@ -7050,6 +10543,12 @@ fn main() {
         disasm_addr_text: "0100".to_owned(),
         show_ppu_window: false,
         center_ppu_window: false,
+        show_ram_search_window: false,
+        center_ram_search_window: false,
+        show_ram_watch_window: false,
+        center_ram_watch_window: false,
+        ram_search: accugb::ram_search::RamSearchState::default(),
+        ram_watch: accugb::ram_watch::RamWatchState::default(),
         ppu_viewer_mode: 0,
         ppu_tilemap: 0,
         ppu_texture: None,
@@ -7091,6 +10590,32 @@ fn main() {
         link_status: std::sync::Arc::new(std::sync::Mutex::new("Disconnected".to_owned())),
         camera_rx: None,
         camera_image_cache: None,
+        movie: None,
+        movie_path: None,
+        movie_read_only: true,
+        movie_frame: 0,
+        movie_alert: None,
+        show_tas_window: false,
+        center_tas_window: false,
+        tas_tab: 0,
+        movie_author_text: String::new(),
+        movie_chapter_text: String::new(),
+        movie_sub_start_text: String::new(),
+        movie_sub_end_text: String::new(),
+        movie_sub_text: String::new(),
+        extra_players_state: [[false; 8]; 3],
+        tas_macros: load_tas_macros(),
+        macro_name_text: String::new(),
+        macro_seq_text: String::new(),
+        macro_playing: None,
+        tas_branches: Vec::new(),
+        active_branch: None,
+        next_branch_id: 1,
+        branch_name_text: String::new(),
+        tas_script: accugb::script::TasScriptState::default(),
+        show_script_window: false,
+        center_script_window: false,
+        avi_export_state: None,
         icon_texture: None,
         icon_size: egui::Vec2::ZERO,
         console_setting: ConsoleKind::Auto,

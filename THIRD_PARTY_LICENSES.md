@@ -19,6 +19,10 @@ Below is a list of the open-source libraries and components shipped or used in A
 
 Transitive dependencies are resolved by Cargo; see `Cargo.lock` for the exact resolved versions and their respective licenses.
 
+## Assets & Fonts
+
+* **Early GameBoy** (`assets/fonts/Early Gameboy.ttf`) by **Jimmy Campbell** - https://www.dafont.com/early-gameboy.font
+
 ## Hardware References & Test Suites
 
 * **SameBoy** (LIJI32) - hardware behavior reference used during development; no code is copied. Clean-room boot ROMs were written for this project.

@@ -376,6 +376,10 @@ impl WorkBoy {
         in_byte
     }
 
+    pub fn key_byte(&self) -> u8 {
+        self.key
+    }
+
     pub fn set_key(&mut self, mut key: u8) {
         if self.user_shift_down != self.shift_down
             && (key & (WB_REQUIRE_SHIFT | WB_FORBID_SHIFT)) == 0

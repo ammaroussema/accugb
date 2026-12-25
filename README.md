@@ -12,12 +12,13 @@ a hardware-accurate Game Boy / Game Boy Color emulator written in rust!
 - **MBC1/2/3/5/6/7, MMM01, M161, HuC1, HuC3, EMS, Wisdom Tree, Tama5 and PocketCam** support!
 - **.gb, .gbc, .bin and .zip roms**, battery-backed ram and MBC3 RTC!
 - **save states** - internal bit-exact snapshots plus **BESS** import/export for cross-emulator exchange!
+- **TAS tools** - `.acgb` (text) and `.acgbin` (binary) movies with bulletproof savestates, frame advance (with skip-lag), slow motion/fast forward, rewind, autofire, auto-hold, macros, branches tree, input editor, chapters, subtitles, RAM Search/Watch, AVI/MP4 (FFmpeg) export, and a built-in Lua-subset scripting window! (see [src/movie-format.md](src/movie-format.md)!)
 - **serial link play** over TCP/IP (host or join by ip:port)!
 - **WorkBoy support** - full serial protocol device with keyboard input and its rtc clock!
 - **Game Boy Printer** support - print jobs saved as images!
 - **Pocket Camera capture** from your webcam, an image file, or a built-in scene!
 - **SGB/SGB2 borders and palettes**, cheats, debugger/disassembler/ppu viewer windows
-- **video options**: themes, lcd color palettes, frame blending, pixel aspect ratio, hi-res (gb_colors) modes
+- **video options**: themes, lcd color palettes, filters, frame blending, pixel aspect ratio, hi-res (gb_colors) modes
 - **audio options**: volume control and selectable high-pass filter modes (accurate / preserve waveform / off)
 - **gamepads** and fully remappable keyboard input, hotkeys
 
@@ -86,6 +87,7 @@ if you have feedback or ideas, feel free to send them through github!
 - [Gekkio](https://github.com/Gekkio/mooneye-gb): mooneye test roms were the backbone of this emulator's accuracy testing!
 - [Blargg](https://github.com/Anselmo1776346/blargg-test-roms): blargg's classic cpu/instruction timing tests!
 - [Matt Currie](https://github.com/mattcurrie/mealybug-tests): mealybug tearing tests for ppu accuracy!
+- [Jimmy Campbell](https://www.dafont.com/early-gameboy.font): creator of the Early GameBoy font used for the UI!
 
 ## License, Privacy & Transparency
 - **monetization:** accugb is 100% free and open-source software with no paid tiers, ads, or in-app purchases!!!

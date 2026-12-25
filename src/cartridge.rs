@@ -394,6 +394,10 @@ impl Cartridge {
         self.mbc == MbcType::PocketCam
     }
 
+    pub fn camera_frame_data(&self) -> Option<Vec<u8>> {
+        self.camera_frame.clone()
+    }
+
     pub fn set_camera_frame(&mut self, frame: Vec<u8>) {
         if frame.len() >= 128 * 120 {
             self.camera_frame = Some(frame);

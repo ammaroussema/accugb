@@ -140,7 +140,7 @@ pub fn spawn_link_socket(
 }
 
 #[derive(Default)]
-struct InputPoller(Option<Box<dyn FnMut() -> [bool; 8]>>);
+struct InputPoller(Option<Box<dyn FnMut() -> [bool; 8] + Send>>);
 
 impl std::fmt::Debug for InputPoller {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -186,6 +186,10 @@ pub struct MemoryBus {
     data_bus_decay_countdown: u8,
     dma_paused: bool,
     input_poller: InputPoller,
+    input_latched: Option<[bool; 8]>,
+    joypad_read_this_frame: std::cell::Cell<bool>,
+    joypad_pending_change: std::cell::Cell<bool>,
+    input_prev_latched: std::cell::Cell<[bool; 8]>,
     link: Option<Arc<LinkEndpoint>>,
     workboy: Option<crate::workboy::WorkBoy>,
     printer: crate::printer::Printer,
@@ -258,6 +262,10 @@ impl Clone for MemoryBus {
             data_bus_decay_countdown: self.data_bus_decay_countdown,
             dma_paused: self.dma_paused,
             input_poller: InputPoller(None),
+            input_latched: self.input_latched,
+            joypad_read_this_frame: std::cell::Cell::new(self.joypad_read_this_frame.get()),
+            joypad_pending_change: std::cell::Cell::new(self.joypad_pending_change.get()),
+            input_prev_latched: std::cell::Cell::new(self.input_prev_latched.get()),
             link: self.link.clone(),
             workboy: self.workboy.clone(),
             printer: self.printer.clone(),
@@ -436,6 +444,10 @@ impl MemoryBus {
             data_bus_decay_countdown: 0,
             dma_paused: false,
             input_poller: InputPoller::default(),
+            input_latched: None,
+            joypad_read_this_frame: std::cell::Cell::new(false),
+            joypad_pending_change: std::cell::Cell::new(false),
+            input_prev_latched: std::cell::Cell::new([false; 8]),
             link: None,
             workboy: None,
             printer: crate::printer::Printer::new(),
@@ -1179,6 +1191,63 @@ impl MemoryBus {
         self.serial.output()
     }
 
+    pub fn power_cycle_preserving_ram(&mut self) {
+        let saved = self.cartridge.save_data();
+        let rom = self.cartridge.rom().to_vec();
+        let cgb_flag = self.cartridge.cgb_flag();
+        let fresh = Cartridge::from_rom(rom);
+        self.cartridge = fresh;
+        let _ = cgb_flag;
+        self.cartridge.load_save_data(&saved);
+        self.boot_rom_enabled = self.boot_rom.is_some();
+        self.boot_rom_disable_pending = false;
+        self.boot_rom_grace_done = false;
+    }
+
+    pub fn link_push_rx(&mut self, bytes: &[u8]) {
+        if let Some(ep) = &self.link {
+            ep.push_rx(bytes.iter().copied());
+        }
+    }
+
+    pub fn replay_reset(&mut self) {
+        let rom = self.cartridge.rom().to_vec();
+        let saved = self.cartridge.save_data();
+        self.cartridge = Cartridge::from_rom(rom);
+        self.cartridge.load_save_data(&saved);
+    }
+
+    pub fn drain_peripheral_events(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let serial = self.serial.take_output();
+        if !serial.is_empty() {
+            out.push(1u8);
+            out.extend_from_slice(&(serial.len() as u32).to_le_bytes());
+            out.extend_from_slice(&serial);
+        }
+        if let Some(wb) = &self.workboy {
+            let key = wb.key_byte();
+            out.push(4u8);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.push(key);
+        }
+        let jobs = self.take_print_jobs();
+        if !jobs.is_empty() {
+            out.push(2u8);
+            out.extend_from_slice(&(jobs.len() as u32).to_le_bytes());
+            for job in &jobs {
+                out.extend_from_slice(&(job.pixels.len() as u32).to_le_bytes());
+                out.extend_from_slice(&job.pixels);
+            }
+        }
+        if let Some(frame) = self.cartridge.camera_frame_data() {
+            out.push(3u8);
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(&frame);
+        }
+        out
+    }
+
     pub fn take_audio_samples(&mut self) -> Vec<f32> {
         let mut samples = self.apu.take_samples();
         if let Some(sgb) = &mut self.sgb {
@@ -1624,6 +1693,15 @@ impl MemoryBus {
         self.ppu.set_cgb_revision(revision);
     }
 
+    pub fn set_debug_layers(&mut self, disable_bg: bool, disable_obj: bool) {
+        self.ppu.set_debug_disable_bg(disable_bg);
+        self.ppu.set_debug_disable_obj(disable_obj);
+    }
+
+    pub fn debug_layers(&self) -> (bool, bool) {
+        self.ppu.debug_layers()
+    }
+
     pub fn cgb_revision(&self) -> u8 {
         self.cgb_revision
     }
@@ -1636,19 +1714,92 @@ impl MemoryBus {
         self.link.as_ref().and_then(|link| link.pop_rx())
     }
 
-    pub fn set_input_poller(&mut self, poller: Box<dyn FnMut() -> [bool; 8]>) {
+    pub fn set_input_poller(&mut self, poller: Box<dyn FnMut() -> [bool; 8] + Send>) {
         self.input_poller.0 = Some(poller);
     }
 
     fn poll_input(&mut self) {
-        let states = {
+        let states = if let Some(lat) = self.input_latched {
+            lat
+        } else {
             let Some(poller) = self.input_poller.0.as_deref_mut() else {
                 return;
             };
             poller()
         };
-        if self.joypad.set_buttons(states) {
+        let changed = self.joypad.set_buttons(states);
+        if changed {
             self.if_reg |= 1 << 4;
+        }
+        let latched_now = self.input_latched.unwrap_or(states);
+        if self.input_prev_latched.get() != latched_now {
+            self.joypad_pending_change.set(true);
+        }
+    }
+
+    pub fn frame_state_hash(&self, cpu: &Cpu) -> u64 {
+        crate::movie::frame_state_hash(
+            cpu.pc,
+            cpu.af(),
+            cpu.bc(),
+            cpu.de(),
+            cpu.hl(),
+            cpu.sp,
+            self.debug_div_counter(),
+            self.ppu.ly(),
+            self.ppu.dot(),
+            &self.wram[..],
+            &self.vram[..],
+            self.cartridge.ram(),
+        )
+    }
+
+    pub fn take_frame_lag(&self) -> bool {
+        let lag = self.joypad_pending_change.get() && !self.joypad_read_this_frame.get();
+        self.joypad_pending_change.set(false);
+        self.joypad_read_this_frame.set(false);
+        if let Some(lat) = self.input_latched {
+            self.input_prev_latched.set(lat);
+        }
+        lag
+    }
+
+    pub fn begin_frame_input(&mut self) {
+        let sampled = self.sample_input();
+        self.input_latched = Some(sampled);
+    }
+
+    pub fn sample_live_input(&mut self) -> [bool; 8] {
+        self.sample_input()
+    }
+
+    pub fn set_frame_input(&mut self, states: [bool; 8]) {
+        self.input_latched = Some(states);
+    }
+
+    pub fn clear_frame_input(&mut self) {
+        self.input_latched = None;
+    }
+
+    pub fn frame_input_byte(&self) -> u8 {
+        match self.input_latched {
+            Some(lat) => {
+                let mut b = 0u8;
+                for (i, &down) in lat.iter().enumerate() {
+                    if down {
+                        b |= 1 << i;
+                    }
+                }
+                b
+            }
+            None => 0,
+        }
+    }
+
+    fn sample_input(&mut self) -> [bool; 8] {
+        match self.input_poller.0.as_deref_mut() {
+            Some(p) => p(),
+            None => [false; 8],
         }
     }
 
@@ -2213,7 +2364,10 @@ impl MemoryBus {
 
     fn read_io(&self, addr: u16) -> u8 {
         match addr {
-            0xFF00 => self.joypad.read(),
+            0xFF00 => {
+                self.joypad_read_this_frame.set(true);
+                self.joypad.read()
+            }
             0xFF01..=0xFF02 => self.serial.read(addr),
             0xFF04..=0xFF07 => self.timer.read(addr),
             0xFF0F => self.if_reg | 0xE0,
@@ -2252,6 +2406,7 @@ impl MemoryBus {
     fn write_io(&mut self, addr: u16, val: u8) {
         match addr {
             0xFF00 => {
+                self.joypad_read_this_frame.set(true);
                 let old_select = self.joypad.select_bits();
                 if self.joypad.write(val) {
                     self.if_reg |= 1 << 4;
