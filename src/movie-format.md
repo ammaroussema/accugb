@@ -222,9 +222,11 @@ Each step is `.` (no input) or `+`-joined button names (`R`/`L`/`U`/`D`/`A`/`B`/
 Tab-separated lines (blank lines and `#` comments ignored):
 
 ```
-<ADDRHEX>\t<size: 1|2|4>\t<fmt: u|s|h>\t<name>
+<ADDRHEX>\t<size: 1|2|4>\t<fmt: u|s|h>\t<name>[\tpin]
 SEP\t<label>
 ```
+
+The optional 5th column (`pin` or `1`) pins the entry to the on-screen Live Watch HUD overlay.
 
 ---
 
@@ -235,12 +237,15 @@ Accessible from **TOOLS → Debug → Lua Script** (supports a Lua subset with v
 
 - `emu.framecount()` — current movie frame
 - `emu.lagcount()` — current lag frame count
+- `emu.yield()` / `emu.frameadvance()` — stops execution for the current frame
 - `memory.readbyte(addr)` / `memory.read_u8(addr)`
+- `memory.readbyterange(addr, len)` — returns a 1-indexed table of bytes
 - `memory.readword(addr)` / `memory.read_u16(addr)`
 - `memory.writebyte(addr, val)` / `memory.write_u8(addr, val)`
+- `savestate.save(slot)` / `savestate.load(slot)` — queues save/load for slot `0..=9` (run via frame advance / `debug_step_frame`)
 - `joypad.get()` — returns P1 button table (`Right`, `Left`, `Up`, `Down`, `A`, `B`, `Select`, `Start`)
 - `joypad.set(tbl)` — overrides P1 input for the frame (and updates the recorded movie frame when recording)
-- `gui.text(x, y, text)` / `gui.rect(x, y, w, h)` — draws overlays scaled onto the emulator screen
+- `gui.text(x, y, text)` / `gui.rect(x, y, w, h)` / `gui.line(x1, y1, x2, y2)` / `gui.pixel(x, y)` — draws overlays scaled onto the emulator screen
 - `print(...)` — writes to the script output log
 
 If `on_frame()` is defined, top-level statements execute once on start so script variables persist

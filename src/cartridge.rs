@@ -386,6 +386,25 @@ impl Cartridge {
         Self::from_rom(vec![0xFF; 0x8000])
     }
 
+    pub fn from_gbs_rom(mut rom: Vec<u8>) -> Self {
+        if rom.len() < 0x8000 {
+            rom.resize(0x8000, 0xFF);
+        }
+        let rom_banks = (rom.len() / 0x4000).max(2);
+        let mut cart = Self::from_rom(vec![0xFF; 0x8000]);
+        cart.rom = rom;
+        cart.rom_banks = rom_banks;
+        cart.mbc = MbcType::Mbc3;
+        cart.mbc30 = true;
+        cart.mbc1_multicart = false;
+        cart.ram = vec![0xFF; 0x2000];
+        cart.ram_banks = 1;
+        cart.ram_enabled = true;
+        cart.has_rtc = false;
+        cart.has_rumble = false;
+        cart
+    }
+
     pub fn mbc_type(&self) -> MbcType {
         self.mbc
     }

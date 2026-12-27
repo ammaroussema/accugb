@@ -187,6 +187,8 @@ pub struct MemoryBus {
     dma_paused: bool,
     input_poller: InputPoller,
     input_latched: Option<[bool; 8]>,
+    pending_vblank_input: Option<[bool; 8]>,
+    prev_in_vblank: bool,
     joypad_read_this_frame: std::cell::Cell<bool>,
     joypad_pending_change: std::cell::Cell<bool>,
     input_prev_latched: std::cell::Cell<[bool; 8]>,
@@ -200,8 +202,6 @@ pub struct MemoryBus {
     cgb_revision: u8,
     agb: bool,
     sgb: Option<Box<crate::sgb::Sgb>>,
-    dmg_intro: Option<crate::intro::DmgIntro>,
-    cgb_intro: Option<crate::intro::CgbIntro>,
     boot_div_counter: u16,
     boot_ly: u8,
     boot_dot: u16,
@@ -219,6 +219,7 @@ pub struct MemoryBus {
     wram_bank: u8,
     gg_patches: Vec<(u16, u8, Option<u8>)>,
     watchpoints: Vec<(u16, u16)>,
+    cond_watchpoints: Vec<(u16, u8, u8, u8)>,
     watch_hit: std::cell::Cell<Option<u16>>,
     rp: u8,
     hdma_src: u16,
@@ -263,6 +264,8 @@ impl Clone for MemoryBus {
             dma_paused: self.dma_paused,
             input_poller: InputPoller(None),
             input_latched: self.input_latched,
+            pending_vblank_input: self.pending_vblank_input,
+            prev_in_vblank: self.prev_in_vblank,
             joypad_read_this_frame: std::cell::Cell::new(self.joypad_read_this_frame.get()),
             joypad_pending_change: std::cell::Cell::new(self.joypad_pending_change.get()),
             input_prev_latched: std::cell::Cell::new(self.input_prev_latched.get()),
@@ -276,8 +279,6 @@ impl Clone for MemoryBus {
             cgb_revision: self.cgb_revision,
             agb: self.agb,
             sgb: self.sgb.clone(),
-            dmg_intro: self.dmg_intro.clone(),
-            cgb_intro: self.cgb_intro.clone(),
             boot_div_counter: self.boot_div_counter,
             boot_ly: self.boot_ly,
             boot_dot: self.boot_dot,
@@ -295,6 +296,7 @@ impl Clone for MemoryBus {
             wram_bank: self.wram_bank,
             gg_patches: self.gg_patches.clone(),
             watchpoints: self.watchpoints.clone(),
+            cond_watchpoints: self.cond_watchpoints.clone(),
             watch_hit: std::cell::Cell::new(self.watch_hit.get()),
             rp: self.rp,
             hdma_src: self.hdma_src,
@@ -335,8 +337,12 @@ impl MemoryBus {
         enable_intro: bool,
     ) -> Self {
         let boot_rom_enabled = boot_rom.is_some();
-        let cgb = console_cgb && cartridge.cgb_flag() & 0x80 != 0;
-        let compat = console_cgb && !cgb;
+        let cgb = if boot_rom_enabled {
+            console_cgb
+        } else {
+            console_cgb && cartridge.cgb_flag() & 0x80 != 0
+        };
+        let compat = !boot_rom_enabled && console_cgb && !cgb;
         let sys_reg = if cgb {
             cartridge.cgb_flag()
         } else if compat {
@@ -390,7 +396,7 @@ impl MemoryBus {
             wram: Box::new([0; WRAM_SIZE]),
             oam: [0; OAM_SIZE],
             hram: [0; HRAM_SIZE],
-            if_reg: 0xE1,
+            if_reg: if boot_rom_enabled { 0xE0 } else { 0xE1 },
             ie_reg: 0x00,
             vram_accessible: true,
             oam_accessible: true,
@@ -445,6 +451,8 @@ impl MemoryBus {
             dma_paused: false,
             input_poller: InputPoller::default(),
             input_latched: None,
+            pending_vblank_input: None,
+            prev_in_vblank: true,
             joypad_read_this_frame: std::cell::Cell::new(false),
             joypad_pending_change: std::cell::Cell::new(false),
             input_prev_latched: std::cell::Cell::new([false; 8]),
@@ -458,16 +466,6 @@ impl MemoryBus {
             cgb_revision: if cgb0 { 3 } else { 5 },
             agb,
             sgb: sgb_state.take(),
-            dmg_intro: if enable_intro && !boot_rom_enabled && !console_cgb && !sgb {
-                Some(crate::intro::DmgIntro::new(dmg0))
-            } else {
-                None
-            },
-            cgb_intro: if enable_intro && !boot_rom_enabled && console_cgb {
-                Some(crate::intro::CgbIntro::new())
-            } else {
-                None
-            },
             sys_reg,
             undoc_regs: [0; 6],
             double_speed: false,
@@ -482,6 +480,7 @@ impl MemoryBus {
             wram_bank: 0,
             gg_patches: Vec::new(),
             watchpoints: Vec::new(),
+            cond_watchpoints: Vec::new(),
             watch_hit: std::cell::Cell::new(None),
             rp: 0,
             hdma_src: 0,
@@ -516,10 +515,35 @@ impl MemoryBus {
         if compat_logo && !boot_rom_enabled && !console_cgb {
             bus.write_compat_logo_tilemap();
         }
+        if boot_rom_enabled {
+            bus.timer.set_div_counter(0xFFFE);
+            if console_cgb {
+                if agb {
+                    bus.wram.copy_from_slice(&crate::gba_init_ram::GBA_INIT_RAM);
+                } else {
+                    for i in 0..0x800 {
+                        let (a, b) = if (i & 0xF) < 8 { (0xFF, 0x00) } else { (0x00, 0xFF) };
+                        for bank in 0..8 {
+                            bus.wram[i + bank * 0x1000] = a;
+                            bus.wram[i + 0x800 + bank * 0x1000] = b;
+                        }
+                    }
+                }
+            } else {
+                for j in 0..2 {
+                    for i in 0..0x100 {
+                        for p in 0..16 {
+                            bus.wram[j * 0x1000 + p * 0x100 + i] =
+                                if p % 2 == 0 { 0x00 } else { 0xFF };
+                        }
+                    }
+                }
+            }
+        }
         bus.boot_div_counter = bus.timer.div_counter();
         bus.boot_ly = bus.ppu.ly();
         bus.boot_dot = bus.ppu.dot();
-        if !enable_intro {
+        if !boot_rom_enabled {
             bus.apply_dmg_handoff_phase();
         }
         bus
@@ -567,6 +591,20 @@ impl MemoryBus {
 
     pub fn is_double_speed(&self) -> bool {
         self.double_speed
+    }
+
+    pub fn set_double_speed(&mut self, double: bool) {
+        if self.cgb {
+            self.double_speed = double;
+        }
+    }
+
+    pub fn gbs_read(&self, addr: u16) -> u8 {
+        self.read_raw(addr)
+    }
+
+    pub fn gbs_write(&mut self, addr: u16, val: u8) {
+        self.write_raw(addr, val);
     }
 
     pub fn key1_armed(&self) -> bool {
@@ -639,22 +677,6 @@ impl MemoryBus {
         self.dma.is_active()
     }
 
-    pub fn intro_active(&self) -> bool {
-        self.dmg_intro
-            .as_ref()
-            .is_some_and(|intro| intro.is_active())
-            || self
-                .cgb_intro
-                .as_ref()
-                .is_some_and(|intro| intro.is_active())
-    }
-
-    pub fn restore_boot_state(&mut self) {
-        self.timer.set_div_counter(self.boot_div_counter);
-        self.ppu.set_phase(self.boot_ly, self.boot_dot);
-        self.apply_dmg_handoff_phase();
-    }
-
     fn apply_dmg_handoff_phase(&mut self) {
         if !self.console_cgb
             && self.sgb.is_none()
@@ -724,20 +746,6 @@ impl MemoryBus {
         w.u16(self.boot_div_counter);
         w.u8(self.boot_ly);
         w.u16(self.boot_dot);
-        match &self.dmg_intro {
-            Some(intro) => {
-                w.bool(true);
-                intro.snapshot(w.out);
-            }
-            None => w.bool(false),
-        }
-        match &self.cgb_intro {
-            Some(intro) => {
-                w.bool(true);
-                intro.snapshot(w.out);
-            }
-            None => w.bool(false),
-        }
         match &self.sgb {
             Some(sgb) => {
                 w.bool(true);
@@ -828,32 +836,6 @@ impl MemoryBus {
             self.boot_div_counter = r.u16()?;
             self.boot_ly = r.u8()?;
             self.boot_dot = r.u16()?;
-            match self.dmg_intro.as_mut() {
-                Some(intro) => {
-                    if !r.bool()? {
-                        return None;
-                    }
-                    intro.restore_snapshot(&mut r)?;
-                }
-                None => {
-                    if r.bool()? {
-                        return None;
-                    }
-                }
-            }
-            match self.cgb_intro.as_mut() {
-                Some(intro) => {
-                    if !r.bool()? {
-                        return None;
-                    }
-                    intro.restore_snapshot(&mut r)?;
-                }
-                None => {
-                    if r.bool()? {
-                        return None;
-                    }
-                }
-            }
             match self.sgb.as_mut() {
                 Some(sgb) => {
                     if !r.bool()? {
@@ -1114,10 +1096,6 @@ impl MemoryBus {
                 self.apu.process_pending_div_events();
                 self.apu.tick_m_cycle(self.cycles_per_m());
                 self.apu.run_deferred_square_ticks();
-                if let Some(intro) = &mut self.dmg_intro {
-                    let ly = self.ppu.ly();
-                    intro.tick_m_cycle(ly, &mut self.apu);
-                }
             }
         }
     }
@@ -1153,6 +1131,14 @@ impl MemoryBus {
         if ppu_res.vblank_irq {
             self.if_reg |= 1 << 0;
         }
+        let in_vblank = !self.ppu.is_lcd_enabled() || self.ppu.mode() == PpuMode::VBlank;
+        if in_vblank && !self.prev_in_vblank {
+            if let Some(states) = self.pending_vblank_input.take() {
+                self.set_frame_input(states);
+                self.poll_input();
+            }
+        }
+        self.prev_in_vblank = in_vblank;
         if ppu_res.stat_irq {
             self.if_reg |= 1 << 1;
         }
@@ -1161,17 +1147,6 @@ impl MemoryBus {
             if self.sgb.is_some() {
                 if let Some(sgb) = &mut self.sgb {
                     sgb.on_frame(self.ppu.framebuffer());
-                }
-            }
-            if let Some(intro) = &self.dmg_intro {
-                if intro.is_active() {
-                    intro.apply_overlay(self.ppu.framebuffer_mut());
-                }
-            }
-            if let Some(intro) = &mut self.cgb_intro {
-                intro.on_frame(&mut self.apu);
-                if intro.is_active() {
-                    intro.apply_overlay(self.ppu.framebuffer_rgb_mut());
                 }
             }
         }
@@ -1286,6 +1261,10 @@ impl MemoryBus {
         self.watchpoints = watchpoints;
     }
 
+    pub fn set_cond_watchpoints(&mut self, cond_watchpoints: Vec<(u16, u8, u8, u8)>) {
+        self.cond_watchpoints = cond_watchpoints;
+    }
+
     pub fn take_watch_hit(&self) -> Option<u16> {
         self.watch_hit.take()
     }
@@ -1298,6 +1277,38 @@ impl MemoryBus {
                 .any(|&(start, end)| addr >= start && addr <= end)
         {
             self.watch_hit.set(Some(addr));
+        }
+    }
+
+    fn note_cond_watch(&self, addr: u16, val: u8, is_write: bool) {
+        if self.cond_watchpoints.is_empty() {
+            return;
+        }
+        for &(target, op, cmp_val, mode) in &self.cond_watchpoints {
+            if addr != target {
+                continue;
+            }
+            let mode_ok = match mode {
+                0 => !is_write,
+                1 => is_write,
+                _ => true,
+            };
+            if !mode_ok {
+                continue;
+            }
+            let hit = match op {
+                0 => val == cmp_val,
+                1 => val != cmp_val,
+                2 => val < cmp_val,
+                3 => val <= cmp_val,
+                4 => val > cmp_val,
+                5 => val >= cmp_val,
+                _ => false,
+            };
+            if hit {
+                self.watch_hit.set(Some(addr));
+                return;
+            }
         }
     }
 
@@ -1646,8 +1657,10 @@ impl MemoryBus {
                 self.boot_rom_enabled = false;
                 self.boot_rom_disable_pending = false;
                 self.boot_rom_grace_done = false;
-                for byte in &mut self.vram[0x3800..0x4000] {
-                    *byte = 0;
+                if self.console_cgb && (self.cartridge.cgb_flag() & 0x80) == 0 {
+                    self.cgb = false;
+                    self.compat = true;
+                    self.ppu.set_cgb_mode(false, true);
                 }
                 if let Some(sgb) = &mut self.sgb {
                     sgb.set_boot_finished();
@@ -1775,6 +1788,21 @@ impl MemoryBus {
 
     pub fn set_frame_input(&mut self, states: [bool; 8]) {
         self.input_latched = Some(states);
+    }
+
+    pub fn set_pending_vblank_input(&mut self, states: [bool; 8]) {
+        self.pending_vblank_input = Some(states);
+    }
+
+    pub fn flush_pending_vblank_input_if_needed(&mut self, cpu_halted: bool) {
+        if (self.stopped || (cpu_halted && (self.ie_reg & 0x10) != 0))
+            && self.pending_vblank_input.is_some()
+        {
+            if let Some(states) = self.pending_vblank_input.take() {
+                self.set_frame_input(states);
+                self.poll_input();
+            }
+        }
     }
 
     pub fn clear_frame_input(&mut self) {
@@ -2221,11 +2249,13 @@ impl MemoryBus {
 
     fn read_raw(&self, addr: u16) -> u8 {
         self.note_watch(addr);
+        let orig_addr = addr;
         let addr = if self.is_addr_in_dma_use(addr) {
             if self.console_cgb
                 && self.bus_for_addr(addr) == Bus::Main
                 && self.dma.src >= 0xE000
             {
+                self.note_cond_watch(orig_addr, 0xFF, false);
                 return 0xFF;
             }
             if self.console_cgb
@@ -2241,11 +2271,12 @@ impl MemoryBus {
         } else {
             addr
         };
-        match addr {
+        let val = match addr {
             0x0000..=0x00FF => {
                 if self.boot_rom_enabled {
                     if let Some(boot) = &self.boot_rom {
                         if let Some(&byte) = boot.get(addr as usize) {
+                            self.note_cond_watch(orig_addr, byte, false);
                             return byte;
                         }
                     }
@@ -2256,6 +2287,7 @@ impl MemoryBus {
                 if self.boot_rom_enabled {
                     if let Some(boot) = &self.boot_rom {
                         if let Some(&byte) = boot.get(addr as usize - BOOT_ROM_SIZE) {
+                            self.note_cond_watch(orig_addr, byte, false);
                             return byte;
                         }
                     }
@@ -2297,11 +2329,14 @@ impl MemoryBus {
             0xFF00..=0xFF7F => self.read_io(addr),
             0xFF80..=0xFFFE => self.hram[(addr - 0xFF80) as usize],
             0xFFFF => self.ie_reg,
-        }
+        };
+        self.note_cond_watch(orig_addr, val, false);
+        val
     }
 
     fn write_raw(&mut self, addr: u16, val: u8) {
         self.note_watch(addr);
+        self.note_cond_watch(addr, val, true);
         if self.bus_for_addr(addr) == Bus::Main && addr < 0xFF00 {
             self.data_bus = val;
             self.data_bus_decay_countdown = 12;
@@ -2381,7 +2416,7 @@ impl MemoryBus {
             0xFF55 if self.cgb => self.hdma_read_len(),
             0xFF68..=0xFF6B if self.console_cgb => self.ppu.read(addr),
             0xFF6C if self.cgb => 0xFE | self.ppu.opri(),
-            0xFF4C if self.cgb => self.sys_reg,
+            0xFF4C if self.console_cgb => self.sys_reg,
             0xFF56 if self.console_cgb && self.cgb => {
                 0x3E | (self.rp & 0xC0) | (self.rp & 0x01)
             }
@@ -2468,13 +2503,19 @@ impl MemoryBus {
                 if self.ppu.write(addr, val) {
                     self.if_reg |= 1 << 1;
                 }
-                if addr == 0xFF40
-                    && was_lcd_on
-                    && !self.ppu.is_lcd_enabled()
-                    && self.hdma_hblank_mode
-                    && prev_mode != PpuMode::HBlank
-                {
-                    self.hdma_block_active = true;
+                if addr == 0xFF40 && was_lcd_on && !self.ppu.is_lcd_enabled() {
+                    if self.hdma_hblank_mode && prev_mode != PpuMode::HBlank {
+                        self.hdma_block_active = true;
+                    }
+                    if !self.prev_in_vblank {
+                        if let Some(states) = self.pending_vblank_input.take() {
+                            self.set_frame_input(states);
+                            self.poll_input();
+                        }
+                    }
+                    self.prev_in_vblank = true;
+                } else if addr == 0xFF40 && !was_lcd_on && self.ppu.is_lcd_enabled() {
+                    self.prev_in_vblank = false;
                 }
                 self.vram_accessible = self.ppu.vram_accessible();
                 self.oam_accessible = self.ppu.oam_accessible();
@@ -2520,6 +2561,13 @@ impl MemoryBus {
             }
             0xFF70 if self.cgb => {
                 self.wram_bank = val & 0x07;
+            }
+            0xFF4C if self.console_cgb && self.boot_rom_enabled => {
+                self.sys_reg = val;
+                let is_compat = (val & 0x0C) != 0;
+                self.compat = is_compat;
+                self.cgb = !is_compat;
+                self.ppu.set_cgb_mode(!is_compat, is_compat);
             }
             0xFF50 => {
                 if val != 0 && self.boot_rom_enabled {

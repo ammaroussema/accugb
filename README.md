@@ -10,16 +10,16 @@ a hardware-accurate Game Boy / Game Boy Color emulator written in rust!
 - passes **a big 158-test accuracy suite (Mooneye acceptance + Blargg + AX6)** and **all 69 SameSuite APU tests**!
 - **every hardware revision, distinctly modeled**: DMG, DMG-0, MGB, SGB, SGB2, CGB-0/A/B/C/D/E and AGB including per-revision apu/ppu quirks!
 - **MBC1/2/3/5/6/7, MMM01, M161, HuC1, HuC3, EMS, Wisdom Tree, Tama5 and PocketCam** support!
-- **.gb, .gbc, .bin and .zip roms**, battery-backed ram and MBC3 RTC!
+- **.gb, .gbc, .bin, .gbs and .zip roms**, battery-backed ram and MBC3 RTC!
 - **save states** - internal bit-exact snapshots plus **BESS** import/export for cross-emulator exchange!
-- **TAS tools** - `.acgb` (text) and `.acgbin` (binary) movies with bulletproof savestates, frame advance (with skip-lag), slow motion/fast forward, rewind, autofire, auto-hold, macros, branches tree, input editor, chapters, subtitles, RAM Search/Watch, AVI/MP4 (FFmpeg) export, and a built-in Lua-subset scripting window! (see [src/movie-format.md](src/movie-format.md)!)
+- **TAS tools** - `.acgb` (text), `.acgbin` (binary) and `.bk2` (BizHawk) movies with bulletproof savestates, frame advance (with skip-lag), slow motion/fast forward, rewind, autofire, auto-hold, macros, branches tree, input editor, chapters, subtitles, RAM Search/Watch (with pinnable Live Watch HUD overlay), AVI/MP4 (FFmpeg) export, and a built-in Lua-subset scripting window! (see [src/movie-format.md](src/movie-format.md)!)
 - **serial link play** over TCP/IP (host or join by ip:port)!
 - **WorkBoy support** - full serial protocol device with keyboard input and its rtc clock!
 - **Game Boy Printer** support - print jobs saved as images!
 - **Pocket Camera capture** from your webcam, an image file, or a built-in scene!
-- **SGB/SGB2 borders and palettes**, cheats, debugger/disassembler/ppu viewer windows
-- **video options**: themes, lcd color palettes, filters, frame blending, pixel aspect ratio, hi-res (gb_colors) modes
-- **audio options**: volume control and selectable high-pass filter modes (accurate / preserve waveform / off)
+- **SGB/SGB2 borders and palettes**, cheats, debugger/disassembler/ppu viewer windows (with RGBDS/WLA-DX `.sym` symbols, trace filter, and conditional breakpoints!)
+- **video options**: themes, lcd color palettes, filters, shaders (dot matrix glow, gbc subpixel, crt scanlines), frame blending, pixel aspect ratio, hi-res (gb_colors) modes
+- **audio options**: volume control, WAV recording, and selectable high-pass filter modes (accurate / preserve waveform / off)
 - **gamepads** and fully remappable keyboard input, hotkeys
 
 ### Platforms
@@ -76,8 +76,8 @@ sudo apt install libasound2-dev libudev-dev libgtk-3-dev libwayland-dev libxkbco
 
 ## Usage
 
-launch AccuGB and use the menu to open a valid rom file (`.gb`, `.gbc`, `.bin`, `.zip`)!
-release zips also include a `bootroms/` folder with the generated boot rom binaries (`dmg.bin`, `dmg0.bin`, `cgb.bin`) — they're embedded in the exe for Boot ROMs mode, and handy if you prefer Custom boot mode!
+launch AccuGB and use the menu to open a valid rom file (`.gb`, `.gbc`, `.bin`, `.gbs`, `.zip`)!
+release zips also include a `bootroms/` folder with the generated boot rom binaries (`dmg.bin`, `dmg0.bin`, `mgb.bin`, `sgb.bin`, `sgb2.bin`, `cgb0.bin`, `cgb.bin`, `cgbE.bin`, `agb.bin`, `agb0.bin`) — they're embedded in the exe for Boot ROMs mode, and handy if you prefer Custom boot mode!
 if you have feedback or ideas, feel free to send them through github!
 
 ## Credits

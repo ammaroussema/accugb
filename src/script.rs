@@ -14,6 +14,21 @@ pub enum GuiDraw {
         w: f32,
         h: f32,
     },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    },
+    Pixel {
+        x: f32,
+        y: f32,
+    },
+}
+
+pub enum SaveStateAction {
+    Save(usize),
+    Load(usize),
 }
 
 pub struct ScriptHost<'a> {
@@ -25,6 +40,8 @@ pub struct ScriptHost<'a> {
     pub joypad_override: Option<u8>,
     pub draws: Vec<GuiDraw>,
     pub logs: Vec<String>,
+    pub savestate_actions: Vec<SaveStateAction>,
+    pub yielded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -625,10 +642,16 @@ impl TasScriptState {
             match s {
                 Stmt::Assign(name, expr) => {
                     let v = self.eval(expr, host)?;
+                    if host.yielded {
+                        return Ok(None);
+                    }
                     self.vars.insert(name.clone(), v);
                 }
                 Stmt::Expr(expr) => {
                     let _ = self.eval(expr, host)?;
+                    if host.yielded {
+                        return Ok(None);
+                    }
                 }
                 Stmt::If(branches, else_body) => {
                     let mut ran = false;
@@ -765,9 +788,23 @@ impl TasScriptState {
                 match name.as_str() {
                     "emu.framecount" => Ok(Val::Num(host.frame as i64)),
                     "emu.lagcount" => Ok(Val::Num(host.lag_count as i64)),
+                    "emu.yield" | "emu.frameadvance" => {
+                        host.yielded = true;
+                        Ok(Val::Nil)
+                    }
                     "memory.readbyte" | "memory.read_u8" => {
                         let addr = evaled.first().map_or(0, Val::as_num) as u16;
                         Ok(Val::Num((host.read_byte)(addr) as i64))
+                    }
+                    "memory.readbyterange" => {
+                        let addr = evaled.first().map_or(0, Val::as_num) as u16;
+                        let len = evaled.get(1).map_or(0, Val::as_num).clamp(0, 0x10000) as usize;
+                        let mut map = HashMap::with_capacity(len);
+                        for i in 0..len {
+                            let val = (host.read_byte)(addr.wrapping_add(i as u16)) as i64;
+                            map.insert((i + 1).to_string(), Val::Num(val));
+                        }
+                        Ok(Val::Table(map))
                     }
                     "memory.readword" | "memory.read_u16" => {
                         let addr = evaled.first().map_or(0, Val::as_num) as u16;
@@ -779,6 +816,16 @@ impl TasScriptState {
                         let addr = evaled.first().map_or(0, Val::as_num) as u16;
                         let val = evaled.get(1).map_or(0, Val::as_num) as u8;
                         (host.write_byte)(addr, val);
+                        Ok(Val::Nil)
+                    }
+                    "savestate.save" => {
+                        let slot = evaled.first().map_or(0, Val::as_num).clamp(0, 9) as usize;
+                        host.savestate_actions.push(SaveStateAction::Save(slot));
+                        Ok(Val::Nil)
+                    }
+                    "savestate.load" => {
+                        let slot = evaled.first().map_or(0, Val::as_num).clamp(0, 9) as usize;
+                        host.savestate_actions.push(SaveStateAction::Load(slot));
                         Ok(Val::Nil)
                     }
                     "joypad.get" => {
@@ -833,6 +880,20 @@ impl TasScriptState {
                         let w = evaled.get(2).map_or(10, Val::as_num) as f32;
                         let h = evaled.get(3).map_or(10, Val::as_num) as f32;
                         host.draws.push(GuiDraw::Rect { x, y, w, h });
+                        Ok(Val::Nil)
+                    }
+                    "gui.line" => {
+                        let x1 = evaled.first().map_or(0, Val::as_num) as f32;
+                        let y1 = evaled.get(1).map_or(0, Val::as_num) as f32;
+                        let x2 = evaled.get(2).map_or(0, Val::as_num) as f32;
+                        let y2 = evaled.get(3).map_or(0, Val::as_num) as f32;
+                        host.draws.push(GuiDraw::Line { x1, y1, x2, y2 });
+                        Ok(Val::Nil)
+                    }
+                    "gui.pixel" => {
+                        let x = evaled.first().map_or(0, Val::as_num) as f32;
+                        let y = evaled.get(1).map_or(0, Val::as_num) as f32;
+                        host.draws.push(GuiDraw::Pixel { x, y });
                         Ok(Val::Nil)
                     }
                     "print" => {

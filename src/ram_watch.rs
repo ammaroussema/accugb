@@ -9,6 +9,7 @@ pub struct RamWatchEntry {
     pub signed: bool,
     pub hex: bool,
     pub is_sep: bool,
+    pub pinned: bool,
     pub val: u64,
 }
 
@@ -69,6 +70,10 @@ impl Default for RamWatchState {
 }
 
 impl RamWatchState {
+    pub fn has_pinned(&self) -> bool {
+        self.entries.iter().any(|e| !e.is_sep && e.pinned)
+    }
+
     pub fn refresh<F>(&mut self, read: F)
     where
         F: Fn(u16) -> u8,
@@ -93,6 +98,7 @@ impl RamWatchState {
             signed,
             hex,
             is_sep: false,
+            pinned: false,
             val: 0,
         });
         self.selected = Some(self.entries.len() - 1);
@@ -134,6 +140,10 @@ impl RamWatchState {
             self.note = "Invalid hex address".to_owned();
             return;
         };
+        let prev_pinned = self
+            .edit_index
+            .and_then(|idx| self.entries.get(idx))
+            .map_or(false, |e| e.pinned);
         let entry = RamWatchEntry {
             name: self.edit_name.trim().to_owned(),
             addr,
@@ -141,6 +151,7 @@ impl RamWatchState {
             signed: self.edit_signed,
             hex: self.edit_hex,
             is_sep: false,
+            pinned: prev_pinned,
             val: 0,
         };
         if let Some(idx) = self.edit_index {
@@ -169,7 +180,14 @@ impl RamWatchState {
                 } else {
                     'u'
                 };
-                out.push_str(&format!("{:04X}\t{}\t{}\t{}\n", e.addr, e.size, fmt, e.name));
+                if e.pinned {
+                    out.push_str(&format!(
+                        "{:04X}\t{}\t{}\t{}\tpin\n",
+                        e.addr, e.size, fmt, e.name
+                    ));
+                } else {
+                    out.push_str(&format!("{:04X}\t{}\t{}\t{}\n", e.addr, e.size, fmt, e.name));
+                }
             }
         }
         out
@@ -191,6 +209,7 @@ impl RamWatchState {
                     signed: false,
                     hex: false,
                     is_sep: true,
+                    pinned: false,
                     val: 0,
                 });
                 continue;
@@ -206,6 +225,9 @@ impl RamWatchState {
                     let hex = fmt == "h";
                     let signed = fmt == "s";
                     let name = parts.get(3).copied().unwrap_or("").to_owned();
+                    let pinned = parts
+                        .get(4)
+                        .map_or(false, |s| s.trim().eq_ignore_ascii_case("pin") || s.trim() == "1");
                     out.push(RamWatchEntry {
                         name,
                         addr,
@@ -213,6 +235,7 @@ impl RamWatchState {
                         signed,
                         hex,
                         is_sep: false,
+                        pinned,
                         val: 0,
                     });
                 }

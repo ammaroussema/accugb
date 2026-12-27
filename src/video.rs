@@ -23,6 +23,14 @@ pub enum LcdGrid {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShaderPreset {
+    Off,
+    DotMatrixGlow,
+    GbcSubpixel,
+    CrtScanlines,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegerScale {
     Auto,
     Off,

@@ -104,6 +104,11 @@ pub struct Movie {
     pub lag_frames: Vec<u64>,
     pub extra_inputs: Vec<(u64, [u8; 3])>,
     pub subtitles: Vec<Subtitle>,
+    pub input_delay: u64,
+    pub boot_combo: u8,
+    pub is_bk2: bool,
+    pub is_gambatte_vblank: bool,
+    pub skip_disk_sram: bool,
 }
 
 const PAD_GLYPHS: [char; 8] = ['R', 'L', 'U', 'D', 'A', 'B', 'S', 'T'];
@@ -143,6 +148,11 @@ impl Movie {
             lag_frames: Vec::new(),
             extra_inputs: Vec::new(),
             subtitles: Vec::new(),
+            input_delay: 0,
+            boot_combo: 0,
+            is_bk2: false,
+            is_gambatte_vblank: false,
+            skip_disk_sram: false,
         }
     }
 
@@ -744,6 +754,11 @@ impl Movie {
             lag_frames,
             extra_inputs,
             subtitles,
+            input_delay: 0,
+            boot_combo: 0,
+            is_bk2: false,
+            is_gambatte_vblank: false,
+            skip_disk_sram: false,
         })
     }
 
@@ -876,6 +891,348 @@ impl Movie {
             lag_frames,
             extra_inputs,
             subtitles,
+            input_delay: 0,
+            boot_combo: 0,
+            is_bk2: false,
+            is_gambatte_vblank: false,
+            skip_disk_sram: false,
         })
+    }
+
+    pub fn to_bk2_bytes(&self) -> std::io::Result<Vec<u8>> {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            let platform = match self.sync.console_kind {
+                2 => "SGB",
+                3 | 4 => "GBC",
+                _ => "GB",
+            };
+            let header = format!(
+                "MovieVersion BizHawk v2.0\nPlatform {platform}\nCore AccuGB\nemuVersion {}\nAuthor {}\nrerecordCount {}\n",
+                self.emu_version, self.author, self.rerecords
+            );
+            zip.start_file("Header.txt", opts)?;
+            zip.write_all(header.as_bytes())?;
+
+            let mut log = String::from("[Input]\nLogKey:#Up|Down|Left|Right|Start|Select|B|A|Power|\n");
+            for seg in &self.segments {
+                match seg {
+                    Segment::Inputs(bytes) => {
+                        for &b in bytes {
+                            log.push('|');
+                            log.push(if b & 0x04 != 0 { 'U' } else { '.' });
+                            log.push(if b & 0x08 != 0 { 'D' } else { '.' });
+                            log.push(if b & 0x02 != 0 { 'L' } else { '.' });
+                            log.push(if b & 0x01 != 0 { 'R' } else { '.' });
+                            log.push(if b & 0x80 != 0 { 'S' } else { '.' });
+                            log.push(if b & 0x40 != 0 { 's' } else { '.' });
+                            log.push(if b & 0x20 != 0 { 'B' } else { '.' });
+                            log.push(if b & 0x10 != 0 { 'A' } else { '.' });
+                            log.push_str(".|\n");
+                        }
+                    }
+                    Segment::PowerCycle | Segment::Reset => {
+                        log.push_str("|........P|\n");
+                    }
+                    Segment::Chapter(_) | Segment::Peripheral(_) => {}
+                }
+            }
+            log.push_str("[/Input]\n");
+            zip.start_file("Input Log.txt", opts)?;
+            zip.write_all(log.as_bytes())?;
+
+            if !self.subtitles.is_empty() {
+                let mut subs = String::new();
+                for sub in &self.subtitles {
+                    let dur = sub.end.saturating_sub(sub.start).max(1);
+                    subs.push_str(&format!(
+                        "subtitle {} 0 0 {} FFFFFFFF {}\n",
+                        sub.start, dur, sub.text
+                    ));
+                }
+                zip.start_file("Subtitles.txt", opts)?;
+                zip.write_all(subs.as_bytes())?;
+            }
+            zip.finish()?;
+        }
+        Ok(cursor.into_inner())
+    }
+
+    pub fn from_bk2_bytes(data: &[u8], default_sync: SyncBlock) -> Option<Movie> {
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).ok()?;
+
+        let mut sync = default_sync;
+        sync.rtc_mode = 0;
+        sync.allow_opposites = true;
+        let mut author = String::new();
+        let mut emu_version = String::from("BizHawk");
+        let mut rerecords: u64 = 0;
+        let mut core_name = String::new();
+        let mut equal_length_frames = false;
+        let mut bios_explicitly_enabled = false;
+        let mut bios_explicitly_disabled = false;
+        let mut use_sram = false;
+
+        if let Ok(mut f) = archive.by_name("Header.txt") {
+            let mut text = String::new();
+            let _ = f.read_to_string(&mut text);
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some((k, v)) = line.split_once(' ') {
+                    let v = v.trim();
+                    match k {
+                        "Platform" => {
+                            sync.console_kind = match v {
+                                "SGB" | "SNES" => 2,
+                                "GBC" => 3,
+                                "GBA" => 4,
+                                "GB" => 1,
+                                _ => sync.console_kind,
+                            };
+                        }
+                        "BoardName" => {
+                            if v.eq_ignore_ascii_case("SGB") || v.eq_ignore_ascii_case("SGB2") {
+                                sync.console_kind = 2;
+                            } else if v.eq_ignore_ascii_case("GBC") || v.eq_ignore_ascii_case("CGB") {
+                                sync.console_kind = 3;
+                            }
+                        }
+                        "IsCGBDMGMode" => {
+                            if v == "1" || v.eq_ignore_ascii_case("true") {
+                                if sync.console_kind != 4 {
+                                    sync.console_kind = 3;
+                                }
+                            }
+                        }
+                        "GBC_Firmware_World" | "GB_Firmware_World" => {
+                            sync.boot_mode = 1;
+                            sync.enable_intro = true;
+                        }
+                        "Core" => core_name = v.to_string(),
+                        "Author" => author = v.to_string(),
+                        "emuVersion" => emu_version = v.to_string(),
+                        "rerecordCount" => rerecords = v.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut f) = archive.by_name("SyncSettings.json") {
+            let mut text = String::new();
+            if f.read_to_string(&mut text).is_ok() {
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("\"consolemode\"") {
+                    if lower.contains("\"dmg\"") || lower.contains("\"consolemode\":1") || lower.contains("\"consolemode\": 1") {
+                        sync.console_kind = 1;
+                        sync.revision = 1;
+                    } else if lower.contains("\"sgb2\"") {
+                        sync.console_kind = 2;
+                        sync.revision = 5;
+                    } else if lower.contains("\"sgb\"") {
+                        sync.console_kind = 2;
+                    } else if lower.contains("\"cgb\"") || lower.contains("\"gbc\"") || lower.contains("\"consolemode\":2") || lower.contains("\"consolemode\": 2") {
+                        sync.console_kind = 3;
+                        sync.revision = 9;
+                    } else if lower.contains("\"consolemode\":3") || lower.contains("\"consolemode\": 3") || lower.contains("\"agb\"") || lower.contains("\"gba\"") {
+                        sync.console_kind = 4;
+                        sync.revision = 13;
+                    } else if lower.contains("\"auto\"") || lower.contains("\"consolemode\":0") || lower.contains("\"consolemode\": 0") {
+                        sync.console_kind = 0;
+                    }
+                }
+                if lower.contains("\"use_sram\":true") || lower.contains("\"use_sram\": true") {
+                    use_sram = true;
+                } else if lower.contains("\"use_sram\":false") || lower.contains("\"use_sram\": false") {
+                    use_sram = false;
+                }
+                if lower.contains("\"equallengthframes\":true")
+                    || lower.contains("\"equallengthframes\": true")
+                    || lower.contains("\"framelength\":1")
+                    || lower.contains("\"framelength\": 1")
+                    || lower.contains("\"framelength\":\"equallengthframes\"")
+                    || lower.contains("\"framelength\": \"equallengthframes\"")
+                {
+                    equal_length_frames = true;
+                }
+                if (lower.contains("\"gbacgb\":true") || lower.contains("\"gbacgb\": true"))
+                    && sync.console_kind == 3
+                {
+                    sync.console_kind = 4;
+                    sync.revision = 13;
+                }
+                if lower.contains("\"enablebios\":true")
+                    || lower.contains("\"enablebios\": true")
+                    || lower.contains("\"useofficialbootrom\":true")
+                    || lower.contains("\"useofficialbootrom\": true")
+                {
+                    sync.boot_mode = 1;
+                    bios_explicitly_enabled = true;
+                } else if lower.contains("\"enablebios\":false")
+                    || lower.contains("\"enablebios\": false")
+                    || lower.contains("\"useofficialbootrom\":false")
+                    || lower.contains("\"useofficialbootrom\": false")
+                {
+                    sync.boot_mode = 0;
+                    sync.enable_intro = false;
+                    bios_explicitly_disabled = true;
+                }
+            }
+        }
+
+        if core_name.eq_ignore_ascii_case("Gambatte")
+            && !bios_explicitly_enabled
+            && !bios_explicitly_disabled
+        {
+            sync.boot_mode = 0;
+            sync.enable_intro = false;
+        }
+
+        let mut input_text = String::new();
+        {
+            let mut f = archive.by_name("Input Log.txt").ok()?;
+            f.read_to_string(&mut input_text).ok()?;
+        }
+
+        #[derive(Clone, Copy)]
+        enum Bk2Col {
+            Bit(u8),
+            Power,
+            Reset,
+            Ignore,
+        }
+
+        let mut cols = vec![
+            Bk2Col::Bit(0x04),
+            Bk2Col::Bit(0x08),
+            Bk2Col::Bit(0x02),
+            Bk2Col::Bit(0x01),
+            Bk2Col::Bit(0x80),
+            Bk2Col::Bit(0x40),
+            Bk2Col::Bit(0x20),
+            Bk2Col::Bit(0x10),
+            Bk2Col::Power,
+        ];
+
+        let mut movie = Movie::new(sync, 0, 0, emu_version);
+        movie.author = author;
+        movie.rerecords = rerecords;
+
+        let mut in_input = false;
+        for raw_line in input_text.lines() {
+            let line = raw_line.trim();
+            if line == "[Input]" {
+                in_input = true;
+                continue;
+            }
+            if line == "[/Input]" {
+                break;
+            }
+            if !in_input {
+                continue;
+            }
+            if let Some(key_str) = line.strip_prefix("LogKey:#") {
+                cols = key_str
+                    .split('|')
+                    .filter(|s| !s.is_empty())
+                    .map(|k| {
+                        let k = k.trim();
+                        let k = k.strip_prefix("P1 ").unwrap_or(k);
+                        if k.eq_ignore_ascii_case("Up") {
+                            Bk2Col::Bit(0x04)
+                        } else if k.eq_ignore_ascii_case("Down") {
+                            Bk2Col::Bit(0x08)
+                        } else if k.eq_ignore_ascii_case("Left") {
+                            Bk2Col::Bit(0x02)
+                        } else if k.eq_ignore_ascii_case("Right") {
+                            Bk2Col::Bit(0x01)
+                        } else if k.eq_ignore_ascii_case("Start") {
+                            Bk2Col::Bit(0x80)
+                        } else if k.eq_ignore_ascii_case("Select") {
+                            Bk2Col::Bit(0x40)
+                        } else if k.eq_ignore_ascii_case("B") {
+                            Bk2Col::Bit(0x20)
+                        } else if k.eq_ignore_ascii_case("A") {
+                            Bk2Col::Bit(0x10)
+                        } else if k.eq_ignore_ascii_case("Power") {
+                            Bk2Col::Power
+                        } else if k.eq_ignore_ascii_case("Reset") {
+                            Bk2Col::Reset
+                        } else {
+                            Bk2Col::Ignore
+                        }
+                    })
+                    .collect();
+                continue;
+            }
+            if let Some(inner) = line.strip_prefix('|').and_then(|s| s.strip_suffix('|')) {
+                let cleaned: Vec<char> = inner.chars().filter(|&c| c != '|').collect();
+                let mut byte = 0u8;
+                let mut power = false;
+                let mut reset = false;
+                for (i, ch) in cleaned.iter().enumerate() {
+                    if *ch == '.' || *ch == ' ' {
+                        continue;
+                    }
+                    if let Some(col) = cols.get(i) {
+                        match col {
+                            Bk2Col::Bit(mask) => byte |= *mask,
+                            Bk2Col::Power => power = true,
+                            Bk2Col::Reset => reset = true,
+                            Bk2Col::Ignore => {}
+                        }
+                    }
+                }
+                if power {
+                    movie.push_power_cycle();
+                } else if reset {
+                    movie.push_reset();
+                } else {
+                    movie.push_input(byte);
+                }
+            }
+        }
+
+        if let Ok(mut f) = archive.by_name("Subtitles.txt") {
+            let mut sub_text = String::new();
+            if f.read_to_string(&mut sub_text).is_ok() {
+                for line in sub_text.lines() {
+                    let rest = match line.trim().strip_prefix("subtitle ") {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    let mut parts = rest.splitn(6, ' ');
+                    let start: u64 = match parts.next().and_then(|s| s.parse().ok()) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let _x = parts.next();
+                    let _y = parts.next();
+                    let dur: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(60);
+                    let _col = parts.next();
+                    let text = parts.next().unwrap_or("").trim().to_string();
+                    if !text.is_empty() {
+                        movie.push_subtitle(start, start + dur, text);
+                    }
+                }
+            }
+        }
+
+        let use_gbhawk_timing = core_name.eq_ignore_ascii_case("GBHawk")
+            || core_name.eq_ignore_ascii_case("SubGBHawk")
+            || equal_length_frames;
+        movie.is_bk2 = use_gbhawk_timing;
+        movie.is_gambatte_vblank = !use_gbhawk_timing && core_name.eq_ignore_ascii_case("Gambatte");
+        movie.skip_disk_sram = !use_sram;
+        movie.input_delay = 0;
+        movie.boot_combo = 0;
+
+        Some(movie)
     }
 }

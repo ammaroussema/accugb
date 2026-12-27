@@ -358,6 +358,11 @@ impl Ppu {
         ppu
     }
 
+    pub fn set_cgb_mode(&mut self, cgb: bool, compat: bool) {
+        self.cgb = cgb;
+        self.compat = compat;
+    }
+
     pub fn new_cgb() -> Self {
         let mut ppu = Self::new();
         ppu.cgb = true;

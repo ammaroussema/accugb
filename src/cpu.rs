@@ -343,14 +343,6 @@ impl Cpu {
 
     // cpu stepping!!
     pub fn step(&mut self, bus: &mut MemoryBus) {
-        if bus.intro_active() {
-            bus.tick_m_cycle_halted();
-            if !bus.intro_active() {
-                bus.restore_boot_state();
-            }
-            return;
-        }
-
         if bus.hdma_cpu_paused() {
             bus.tick_m_cycle();
             return;
