@@ -201,6 +201,7 @@ const BASE_UI_FONT_SIZE: f32 = 13.0;
 const BASE_WINDOW_WIDTH: f32 = 960.0;
 const MENU_BUTTON_HEIGHT: f32 = 48.0;
 const MENU_BUTTON_GAP: f32 = 0.0;
+const RA_HARDCORE_AVAILABLE: bool = false;
 const SETTINGS_LABEL_WIDTH: f32 = 360.0;
 const SETTINGS_FIELD_WIDTH: f32 = 300.0;
 const SETTINGS_ROW_GAP: f32 = 12.0;
@@ -482,6 +483,100 @@ fn movie_after_frame(
             mv.record_hash(frame, h);
         }
     }
+}
+
+fn current_ra_progress(
+    client: Option<&accugb::ra::RaClient>,
+) -> Option<Vec<u8>> {
+    let client = client?;
+    if !client.game_loaded() {
+        return None;
+    }
+    client.serialize_progress().filter(|blob| !blob.is_empty())
+}
+
+fn ra_trailer_append(mut bytes: Vec<u8>, blob: Option<&[u8]>) -> Vec<u8> {
+    if let Some(blob) = blob {
+        if !blob.is_empty() {
+            bytes.extend_from_slice(blob);
+            bytes.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(b"RCH1");
+        }
+    }
+    bytes
+}
+
+fn ra_trailer_strip(bytes: &[u8]) -> (&[u8], Option<Vec<u8>>) {
+    if bytes.len() >= 8 && &bytes[bytes.len() - 4..] == b"RCH1" {
+        let len_start = bytes.len() - 8;
+        let blob_len =
+            u32::from_le_bytes([bytes[len_start], bytes[len_start + 1], bytes[len_start + 2], bytes[len_start + 3]])
+                as usize;
+        if blob_len > 0 && blob_len <= len_start {
+            let blob_begin = len_start - blob_len;
+            return (
+                &bytes[..blob_begin],
+                Some(bytes[blob_begin..len_start].to_vec()),
+            );
+        }
+    }
+    (bytes, None)
+}
+
+fn snapshot_bytes_with_ra(
+    client: Option<&accugb::ra::RaClient>,
+    bus: &MemoryBus,
+    cpu: &Cpu,
+) -> Vec<u8> {
+    let raw = bus.snapshot_bytes(cpu);
+    ra_trailer_append(raw, current_ra_progress(client).as_deref())
+}
+
+fn restore_snapshot_with_ra(
+    client: Option<&accugb::ra::RaClient>,
+    bus: &mut MemoryBus,
+    cpu: &mut Cpu,
+    bytes: &[u8],
+) -> bool {
+    let (core, blob) = ra_trailer_strip(bytes);
+    if !bus.restore_snapshot_bytes(cpu, core) {
+        return false;
+    }
+    if let Some(client) = client {
+        if client.game_loaded() {
+            client.deserialize_progress(blob.as_deref());
+        }
+    }
+    true
+}
+
+fn ra_dll_present() -> bool {
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+    else {
+        return false;
+    };
+    dir.join("RA_Integration.dll").is_file() || dir.join("RA_Integration-x64.dll").is_file()
+}
+
+fn ra_image_dir() -> PathBuf {
+    settings_path().with_file_name("ra_images")
+}
+
+fn ra_decode_texture(
+    ctx: &egui::Context,
+    key: &str,
+    bytes: &[u8],
+) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(ctx.load_texture(
+        key.to_owned(),
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba.as_raw()),
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 fn embed_movie(bytes: &[u8], movie_bytes: Option<&[u8]>) -> Vec<u8> {
@@ -1087,6 +1182,11 @@ struct Settings {
     show_tas_hud: bool,
     show_watch_hud: bool,
     run_ahead_frames: u32,
+    ra_enabled: bool,
+    ra_username: String,
+    ra_token: String,
+    ra_hardcore: bool,
+    ra_show_unofficial: bool,
     debug_profile: bool,
     breakpoints: Vec<u16>,
     watchpoints: Vec<(u16, u16)>,
@@ -1212,6 +1312,12 @@ fn legacy_cheats() -> Vec<CheatEntry> {
         },
     };
     parse_cheat_entries(&text)
+}
+
+struct RaToast {
+    title: String,
+    body: String,
+    until: Instant,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1854,6 +1960,11 @@ impl Default for Settings {
             show_tas_hud: true,
             show_watch_hud: true,
             run_ahead_frames: 0,
+            ra_enabled: true,
+            ra_username: String::new(),
+            ra_token: String::new(),
+            ra_hardcore: true,
+            ra_show_unofficial: false,
             debug_profile: false,
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
@@ -1865,6 +1976,7 @@ impl Default for Settings {
 struct Emulation {
     cpu: Cpu,
     bus: MemoryBus,
+    ra_progress: Option<Vec<u8>>,
 }
 
 struct SaveStates {
@@ -1927,6 +2039,34 @@ struct App {
     center_video_window: bool,
     show_link_window: bool,
     center_link_window: bool,
+    show_ra_window: bool,
+    center_ra_window: bool,
+    show_ra_list_window: bool,
+    center_ra_list_window: bool,
+    ra_images: HashMap<String, Option<egui::TextureHandle>>,
+    ra_image_pending: HashMap<u64, String>,
+    ra_trackers: Vec<(u32, String)>,
+    ra_lboard_titles: HashMap<u32, String>,
+    ra_progress_overlay: Option<String>,
+    ra_challenge_overlay: Option<String>,
+    ra_client: Option<accugb::ra::RaClient>,
+    ra_username_text: String,
+    ra_password_text: String,
+    ra_show_password: bool,
+    ra_status: String,
+    ra_login_pending: bool,
+    ra_toasts: VecDeque<RaToast>,
+    ra_rom_bytes: Option<Vec<u8>>,
+    ra_last_idle: Instant,
+    ra_window_fingerprint: String,
+    ra_prev_focus_wanted: bool,
+    ra_focus_pause_denied: bool,
+    ra_hwnd: usize,
+    ra_raintegration_requested: bool,
+    ra_raintegration_loaded: bool,
+    ra_raintegration_failed: bool,
+    ra_auto_login_done: bool,
+    ra_raintegration_menu: Vec<accugb::ra::RaMenuItem>,
     show_cheats_window: bool,
     center_cheats_window: bool,
     show_debug_window: bool,
@@ -2102,6 +2242,11 @@ impl App {
             }
         }
 
+        self.ra_rom_bytes = if self.settings.ra_enabled {
+            Some(rom.clone())
+        } else {
+            None
+        };
         let (cpu, mut bus) = make_emulation(
             Cartridge::from_rom(rom),
             self.console_setting,
@@ -2120,6 +2265,13 @@ impl App {
             bus.set_link(Some(std::sync::Arc::clone(ep)));
         }
         let rom_crc = accugb::movie::crc32(bus.debug_rom());
+        let ra_saved = (
+            self.settings.ra_enabled,
+            self.settings.ra_username.clone(),
+            self.settings.ra_token.clone(),
+            self.settings.ra_hardcore,
+            self.settings.ra_show_unofficial,
+        );
         if let Some(profile) = load_game_profile(rom_crc) {
             if self.global_settings_backup.is_none() {
                 self.global_settings_backup = Some(self.settings.clone());
@@ -2134,6 +2286,11 @@ impl App {
         } else {
             self.active_game_profile = None;
         }
+        self.settings.ra_enabled = ra_saved.0;
+        self.settings.ra_username = ra_saved.1;
+        self.settings.ra_token = ra_saved.2;
+        self.settings.ra_hardcore = ra_saved.3;
+        self.settings.ra_show_unofficial = ra_saved.4;
         bus.set_allow_opposites(self.settings.allow_opposites);
         bus.set_watchpoints(self.settings.watchpoints.clone());
         bus.set_cond_watchpoints(self.cond_watchpoints.clone());
@@ -2174,7 +2331,12 @@ impl App {
 
         let frame_duration = frame_duration_for_clock(bus.clock_hz());
         self.drain_audio_queue();
-        self.emu = Some(Emulation { cpu, bus });
+        self.emu = Some(Emulation {
+            cpu,
+            bus,
+            ra_progress: None,
+        });
+        self.ra_begin_load_current();
         self.movie = None;
         self.movie_path = None;
         self.movie_frame = 0;
@@ -2240,6 +2402,8 @@ impl App {
     }
 
     fn close_rom(&mut self) {
+        self.ra_unload_game();
+        self.ra_rom_bytes = None;
         if let Some(mut emu) = self.emu.take() {
             if self.settings.autosave_sram {
                 save_battery_ram(&self.sav_path, &mut emu.bus);
@@ -2273,10 +2437,473 @@ impl App {
         self.next_frame = Instant::now() + self.frame_duration;
     }
 
+    fn ra_ensure_client(&mut self) -> bool {
+        if self.ra_client.is_none() && self.settings.ra_enabled {
+            self.ra_client = accugb::ra::RaClient::new();
+            if RA_HARDCORE_AVAILABLE && self.settings.ra_hardcore {
+                if let Some(client) = &self.ra_client {
+                    client.set_hardcore_enabled(true);
+                }
+            }
+        }
+        self.ra_client.is_some()
+    }
+
+    #[cfg(windows)]
+    fn ra_try_load_raintegration(&mut self) {
+        if !self.ra_ensure_client() {
+            return;
+        }
+        self.ra_raintegration_requested = true;
+        let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+        else {
+            return;
+        };
+        if !dir.join("RA_Integration.dll").is_file()
+            && !dir.join("RA_Integration-x64.dll").is_file()
+        {
+            return;
+        }
+        if let Some(client) = &self.ra_client {
+            client.begin_load_raintegration(&dir, self.ra_hwnd as *mut std::ffi::c_void);
+        }
+    }
+
+    fn ra_hardcore(&self) -> bool {
+        RA_HARDCORE_AVAILABLE
+            && self.settings.ra_hardcore
+            && self.ra_client.as_ref().map_or(false, |c| c.logged_in())
+    }
+
+    fn ra_blocked(&mut self, message: &str) {
+        self.ra_push_toast(
+            "Hardcore Mode".to_owned(),
+            message.to_owned(),
+            4,
+        );
+    }
+
+    fn ra_logged_in(&self) -> bool {
+        self.ra_client.as_ref().map_or(false, |c| c.logged_in())
+    }
+
+    fn ra_auto_login(&mut self) {
+        #[cfg(windows)]
+        if ra_dll_present()
+            && !self.ra_raintegration_loaded
+            && !self.ra_raintegration_failed
+        {
+            return;
+        }
+        if !self.settings.ra_enabled
+            || self.settings.ra_token.is_empty()
+            || self.settings.ra_username.is_empty()
+        {
+            return;
+        }
+        self.ra_auto_login_done = true;
+        if self.ra_ensure_client() {
+            let username = self.settings.ra_username.clone();
+            let token = self.settings.ra_token.clone();
+            if let Some(client) = &self.ra_client {
+                client.begin_login_with_token(&username, &token);
+            }
+            self.ra_login_pending = true;
+            self.ra_status = "Logging in to RetroAchievements...".to_owned();
+        }
+    }
+
+    fn ra_begin_load_current(&mut self) {
+        if let Some(emu) = &self.emu {
+            let bus_ptr = &emu.bus as *const accugb::bus::MemoryBus;
+            if let Some(client) = &self.ra_client {
+                client.set_memory_source(bus_ptr);
+            }
+        }
+        if !self.ra_logged_in() {
+            return;
+        }
+        let Some(data) = self.ra_rom_bytes.clone() else {
+            return;
+        };
+        if let Some(client) = &self.ra_client {
+            if let Some(path) = &self.rom_path {
+                if let Some(stem) = path.file_stem() {
+                    client.set_game_name(&stem.to_string_lossy());
+                }
+            }
+            client.unload_game();
+            client.begin_load_game(&data);
+        }
+    }
+
+    fn ra_unload_game(&self) {
+        if let Some(client) = &self.ra_client {
+            if client.game_loaded() {
+                client.unload_game();
+            }
+        }
+    }
+
+    fn ra_push_toast(&mut self, title: String, body: String, secs: u64) {
+        self.ra_toasts.push_back(RaToast {
+            title,
+            body,
+            until: Instant::now() + Duration::from_secs(secs),
+        });
+        while self.ra_toasts.len() > 3 {
+            self.ra_toasts.pop_front();
+        }
+    }
+
+    fn ra_texture_for(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        key: &str,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(cached) = self.ra_images.get(key) {
+            return cached.clone();
+        }
+        if self.ra_image_pending.values().any(|pending| pending == key) {
+            return None;
+        }
+        if url.is_empty() {
+            self.ra_images.insert(key.to_owned(), None);
+            return None;
+        }
+        let path = ra_image_dir().join(key);
+        if path.is_file() {
+            let texture = fs::read(&path)
+                .ok()
+                .and_then(|bytes| ra_decode_texture(ctx, key, &bytes));
+            self.ra_images.insert(key.to_owned(), texture.clone());
+            return texture;
+        }
+        if self.ra_ensure_client() {
+            let id = self.ra_client.as_ref().unwrap().next_generic_id();
+            let user_agent = self.ra_client.as_ref().unwrap().user_agent().to_owned();
+            self.ra_image_pending.insert(id, key.to_owned());
+            if let Some(client) = &self.ra_client {
+                client.enqueue_http(accugb::ra::HttpJob {
+                    target: accugb::ra::JobTarget::Generic(id),
+                    url: url.to_owned(),
+                    post_data: None,
+                    content_type: None,
+                    user_agent,
+                });
+            }
+        }
+        None
+    }
+
+    fn ra_poll(&mut self, ctx: &egui::Context) {
+        if let Some(emu) = &self.emu {
+            let bus_ptr = &emu.bus as *const accugb::bus::MemoryBus;
+            if let Some(client) = &self.ra_client {
+                client.set_memory_source(bus_ptr);
+            }
+        }
+        let (
+            login_results,
+            load_results,
+            events,
+            generic_completions,
+            raintegration_events,
+            raintegration_results,
+        ) = {
+            let Some(client) = &self.ra_client else {
+                return;
+            };
+            client.dispatch_http_completions();
+            let login_results = client.take_login_results();
+            let load_results = client.take_load_results();
+            let events = client.take_events();
+            let generic_completions = client.take_generic_completions();
+            let raintegration_events = client.take_raintegration_events();
+            let raintegration_results = client.take_raintegration_results();
+            let _ = client.take_logs();
+            (
+                login_results,
+                load_results,
+                events,
+                generic_completions,
+                raintegration_events,
+                raintegration_results,
+            )
+        };
+        for (success, error) in raintegration_results {
+            if success {
+                self.ra_raintegration_loaded = true;
+                #[cfg(windows)]
+                {
+                    if let Some(client) = &self.ra_client {
+                        self.ra_raintegration_menu = client.raintegration_menu();
+                    }
+                }
+            } else {
+                self.ra_raintegration_failed = true;
+                self.ra_push_toast(
+                    "RAIntegration".to_owned(),
+                    if error.is_empty() {
+                        "Failed to load RA_Integration.dll.".to_owned()
+                    } else {
+                        format!("Failed to load RA_Integration.dll: {error}")
+                    },
+                    6,
+                );
+            }
+        }
+        for event in raintegration_events {
+            match event.kind {
+                accugb::ra::RAINTEGRATION_EVENT_MENU_CHANGED => {
+                    #[cfg(windows)]
+                    {
+                        if let Some(client) = &self.ra_client {
+                            self.ra_raintegration_menu = client.raintegration_menu();
+                        }
+                    }
+                }
+                accugb::ra::RAINTEGRATION_EVENT_MENUITEM_CHECKED_CHANGED => {
+                    if let Some(updated) = event.menu_item.clone() {
+                        if let Some(slot) = self
+                            .ra_raintegration_menu
+                            .iter_mut()
+                            .find(|item| item.id == updated.id)
+                        {
+                            *slot = updated;
+                        } else {
+                            self.ra_raintegration_menu.push(updated);
+                        }
+                    }
+                }
+                accugb::ra::RAINTEGRATION_EVENT_HARDCORE_CHANGED => {
+                    if let Some(client) = &self.ra_client {
+                        self.settings.ra_hardcore = client.hardcore_enabled();
+                        save_settings(&self.settings);
+                    }
+                }
+                accugb::ra::RAINTEGRATION_EVENT_PAUSE => {
+                    if !self.paused {
+                        self.toggle_pause();
+                    }
+                }
+                _ => {}
+            }
+        }
+        for completion in generic_completions {
+            let accugb::ra::JobTarget::Generic(id) = completion.target else {
+                continue;
+            };
+            let Some(key) = self.ra_image_pending.remove(&id) else {
+                continue;
+            };
+            let mut texture = None;
+            if (200..300).contains(&completion.status) && !completion.body.is_empty() {
+                let dir = ra_image_dir();
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::write(dir.join(&key), &completion.body);
+                texture = ra_decode_texture(ctx, &key, &completion.body);
+            }
+            self.ra_images.insert(key, texture);
+        }
+        for result in login_results {
+            self.ra_login_pending = false;
+            if result.success {
+                if let Some(user) = result.user {
+                    self.settings.ra_username = user.username.clone();
+                    self.settings.ra_token = user.token.clone();
+                    self.ra_username_text = user.username.clone();
+                    self.ra_password_text.clear();
+                    save_settings(&self.settings);
+                    self.ra_status.clear();
+                }
+                self.ra_begin_load_current();
+            } else if result.error.is_empty() {
+                self.ra_status = "RetroAchievements login failed.".to_owned();
+            } else {
+                self.ra_status = format!("Login failed: {}", result.error);
+            }
+        }
+        for result in load_results {
+            if !result.success {
+                if !result.error.is_empty() {
+                    self.ra_status = format!("RetroAchievements: {}", result.error);
+                }
+                continue;
+            }
+            let Some(game) = result.game else {
+                continue;
+            };
+            if game.id == 0 {
+                self.ra_status = "No achievements for this game.".to_owned();
+                continue;
+            }
+            let summary = result.summary;
+            if let Some(emu) = &self.emu {
+                if let Some(blob) = &emu.ra_progress {
+                    if let Some(client) = &self.ra_client {
+                        client.deserialize_progress(Some(blob));
+                    }
+                }
+            }
+            let mode = if self.ra_hardcore() {
+                "Hardcore"
+            } else {
+                "Casual"
+            };
+            let body = if summary.num_core_achievements == 0 {
+                "This game has no achievements.".to_owned()
+            } else if summary.num_unsupported_achievements > 0 {
+                format!(
+                    "You have {} of {} achievements unlocked ({} unsupported) - {}",
+                    summary.num_unlocked_achievements,
+                    summary.num_core_achievements,
+                    summary.num_unsupported_achievements,
+                    mode
+                )
+            } else {
+                format!(
+                    "You have {} of {} achievements unlocked - {}",
+                    summary.num_unlocked_achievements, summary.num_core_achievements, mode
+                )
+            };
+            self.ra_push_toast(game.title, body, 6);
+        }
+        for event in events {
+            match event.kind {
+                accugb::ra::EVENT_ACHIEVEMENT_TRIGGERED => {
+                    self.ra_push_toast(
+                        "Achievement Unlocked".to_owned(),
+                        format!(
+                            "{} (+{} pts)",
+                            event.achievement_title, event.achievement_points
+                        ),
+                        5,
+                    );
+                }
+                accugb::ra::EVENT_GAME_COMPLETED => {
+                    self.ra_push_toast(
+                        "Game Completed!".to_owned(),
+                        "All achievements unlocked!".to_owned(),
+                        6,
+                    );
+                }
+                accugb::ra::EVENT_SUBSET_COMPLETED => {
+                    self.ra_push_toast(
+                        "Subset Completed!".to_owned(),
+                        "All achievements unlocked!".to_owned(),
+                        6,
+                    );
+                }
+                accugb::ra::EVENT_SERVER_ERROR => {
+                    self.ra_push_toast(
+                        "RetroAchievements Error".to_owned(),
+                        event.error_message,
+                        6,
+                    );
+                }
+                14 => {
+                    if let Some(client) = &self.ra_client {
+                        client.reset();
+                    }
+                    self.reload_current_rom();
+                }
+                17 => {
+                    self.ra_push_toast(
+                        "Connection Lost".to_owned(),
+                        "Unlocks will sync when reconnected.".to_owned(),
+                        5,
+                    );
+                }
+                18 => {
+                    self.ra_push_toast(
+                        "Reconnected".to_owned(),
+                        "Pending unlocks synced.".to_owned(),
+                        4,
+                    );
+                }
+                accugb::ra::EVENT_LEADERBOARD_STARTED => {
+                    if event.leaderboard_id != 0 {
+                        self.ra_lboard_titles
+                            .insert(event.leaderboard_id, event.leaderboard_title.clone());
+                    }
+                }
+                accugb::ra::EVENT_LEADERBOARD_FAILED => {
+                    self.ra_trackers
+                        .retain(|(id, _)| *id != event.leaderboard_id);
+                    self.ra_push_toast(
+                        "Leaderboard Failed".to_owned(),
+                        event.leaderboard_title.clone(),
+                        5,
+                    );
+                }
+                accugb::ra::EVENT_LEADERBOARD_SUBMITTED => {
+                    self.ra_push_toast(
+                        "Leaderboard Submitted".to_owned(),
+                        event.leaderboard_title.clone(),
+                        5,
+                    );
+                }
+                accugb::ra::EVENT_LEADERBOARD_TRACKER_SHOW
+                | accugb::ra::EVENT_LEADERBOARD_TRACKER_UPDATE => {
+                    if event.tracker_id != 0 {
+                        if let Some(slot) = self
+                            .ra_trackers
+                            .iter_mut()
+                            .find(|(id, _)| *id == event.tracker_id)
+                        {
+                            slot.1 = event.tracker_display.clone();
+                        } else {
+                            self.ra_trackers
+                                .push((event.tracker_id, event.tracker_display.clone()));
+                        }
+                    }
+                }
+                accugb::ra::EVENT_LEADERBOARD_TRACKER_HIDE => {
+                    self.ra_trackers.retain(|(id, _)| *id != event.tracker_id);
+                }
+                accugb::ra::EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_SHOW => {
+                    self.ra_challenge_overlay =
+                        Some(format!("Challenge: {}", event.achievement_title));
+                }
+                accugb::ra::EVENT_ACHIEVEMENT_CHALLENGE_INDICATOR_HIDE => {
+                    self.ra_challenge_overlay = None;
+                }
+                accugb::ra::EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_SHOW
+                | accugb::ra::EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_UPDATE => {
+                    self.ra_progress_overlay = if event.measured_progress.is_empty() {
+                        if event.achievement_title.is_empty() {
+                            None
+                        } else {
+                            Some(event.achievement_title.clone())
+                        }
+                    } else {
+                        Some(format!(
+                            "{}: {}",
+                            event.achievement_title, event.measured_progress
+                        ))
+                    };
+                }
+                accugb::ra::EVENT_ACHIEVEMENT_PROGRESS_INDICATOR_HIDE => {
+                    self.ra_progress_overlay = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn restore_run_ahead(&mut self) {
         if let Some(snap) = self.run_ahead_snapshot.take() {
             if let Some(emu) = &mut self.emu {
-                let _ = emu.bus.restore_snapshot_bytes(&mut emu.cpu, &snap);
+                let _ = restore_snapshot_with_ra(
+                    self.ra_client.as_ref(),
+                    &mut emu.bus,
+                    &mut emu.cpu,
+                    &snap,
+                );
                 let _ = emu.bus.take_audio_samples();
             }
         }
@@ -2550,6 +3177,7 @@ impl App {
             snapshot.bus.set_apu_sample_rate(*sample_rate);
         }
         self.drain_audio_queue();
+        let ra_blob = snapshot.ra_progress.clone();
         snapshot.bus.take_frame_ready();
         let _ = snapshot.bus.take_audio_samples();
         self.serial_cursor = snapshot.bus.serial_output().len();
@@ -2557,6 +3185,11 @@ impl App {
         let (disp_w, disp_h) = display_size(snapshot.bus.is_sgb(), self.settings.sgb_border);
         let sgb_mode = snapshot.bus.is_sgb();
         self.emu = Some(snapshot);
+        if let Some(client) = &self.ra_client {
+            if client.game_loaded() {
+                client.deserialize_progress(ra_blob.as_deref());
+            }
+        }
         self.movie_on_snapshot_load();
         self.rewind_states.clear();
         self.run_ahead_snapshot = None;
@@ -2581,9 +3214,10 @@ impl App {
 
     fn quick_save(&mut self) {
         self.restore_run_ahead();
-        let (Some(path), Some(snapshot)) = (self.rom_path.clone(), self.emu.clone()) else {
+        let (Some(path), Some(mut snapshot)) = (self.rom_path.clone(), self.emu.clone()) else {
             return;
         };
+        snapshot.ra_progress = current_ra_progress(self.ra_client.as_ref());
         let states = self
             .save_states
             .entry(path.clone())
@@ -2595,12 +3229,17 @@ impl App {
     }
 
     fn quick_load(&mut self) {
+        if self.ra_hardcore() {
+            self.ra_blocked("Loading save states is disabled in hardcore mode.");
+            return;
+        }
         let Some(path) = self.rom_path.clone() else {
             return;
         };
-        let Some(current) = self.emu.clone() else {
+        let Some(mut current) = self.emu.clone() else {
             return;
         };
+        current.ra_progress = current_ra_progress(self.ra_client.as_ref());
         let Some(snapshot) = self
             .save_states
             .get(&path)
@@ -2614,10 +3253,14 @@ impl App {
 
     fn save_slot(&mut self, index: usize) {
         self.restore_run_ahead();
-        let (Some(path), Some(snapshot)) = (self.rom_path.clone(), self.emu.clone()) else {
+        let (Some(path), Some(mut snapshot)) = (self.rom_path.clone(), self.emu.clone()) else {
             return;
         };
-        let raw = snapshot.bus.snapshot_bytes(&snapshot.cpu);
+        snapshot.ra_progress = current_ra_progress(self.ra_client.as_ref());
+        let raw = ra_trailer_append(
+            snapshot.bus.snapshot_bytes(&snapshot.cpu),
+            snapshot.ra_progress.as_deref(),
+        );
         let movie_bytes = self.movie.as_ref().map(|m| m.to_bytes());
         let bytes = embed_movie(&raw, movie_bytes.as_deref());
         let prev_bytes = fs::read(slot_path(&path, index, &self.settings.savestates_directory)).ok();
@@ -2633,12 +3276,17 @@ impl App {
     }
 
     fn load_slot(&mut self, index: usize) {
+        if self.ra_hardcore() {
+            self.ra_blocked("Loading save states is disabled in hardcore mode.");
+            return;
+        }
         let Some(path) = self.rom_path.clone() else {
             return;
         };
-        let Some(current) = self.emu.clone() else {
+        let Some(mut current) = self.emu.clone() else {
             return;
         };
+        current.ra_progress = current_ra_progress(self.ra_client.as_ref());
         let snapshot = match self
             .save_states
             .get(&path)
@@ -2657,9 +3305,11 @@ impl App {
                     Some(pair) => pair,
                     None => return,
                 };
-                if !candidate.bus.restore_snapshot_bytes(&mut candidate.cpu, &state_bytes) {
+                let (core, blob) = ra_trailer_strip(&state_bytes);
+                if !candidate.bus.restore_snapshot_bytes(&mut candidate.cpu, core) {
                     return;
                 }
+                candidate.ra_progress = blob;
                 if let Some(mb) = embedded {
                     if let Some(mv) = accugb::movie::Movie::from_bytes(&mb) {
                         self.movie = Some(mv);
@@ -2688,19 +3338,26 @@ impl App {
                 continue;
             };
             let mut candidate = template.clone();
-            if candidate.bus.restore_snapshot_bytes(&mut candidate.cpu, &bytes) {
+            let (core, blob) = ra_trailer_strip(&bytes);
+            if candidate.bus.restore_snapshot_bytes(&mut candidate.cpu, core) {
+                candidate.ra_progress = blob;
                 states.slots[i] = Some(candidate);
             }
         }
     }
 
     fn undo_last_load(&mut self) {
+        if self.ra_hardcore() {
+            self.ra_blocked("Loading save states is disabled in hardcore mode.");
+            return;
+        }
         let Some(path) = self.rom_path.clone() else {
             return;
         };
-        let Some(current) = self.emu.clone() else {
+        let Some(mut current) = self.emu.clone() else {
             return;
         };
+        current.ra_progress = current_ra_progress(self.ra_client.as_ref());
         let Some((undo_path, snapshot)) = self.undo_snapshot.take() else {
             return;
         };
@@ -2860,6 +3517,7 @@ impl App {
             .add_filter("AccuGB Text Movie", &["acgb"])
             .add_filter("AccuGB Binary Movie", &["acgbin"])
             .add_filter("BizHawk Movie", &["bk2"])
+            .add_filter("VBA Movie", &["vbm"])
             .save_file()
         else {
             return;
@@ -2882,7 +3540,13 @@ impl App {
             .extension()
             .and_then(|e| e.to_str())
             .map_or(false, |e| e.eq_ignore_ascii_case("acgbin"));
-        let payload = if is_bk2 {
+        let is_vbm = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case("vbm"));
+        let payload = if is_vbm {
+            mv.to_vbm_bytes()
+        } else if is_bk2 {
             match mv.to_bk2_bytes() {
                 Ok(b) => b,
                 Err(e) => {
@@ -2903,9 +3567,13 @@ impl App {
     }
 
     fn movie_open(&mut self) {
+        if self.ra_hardcore() {
+            self.ra_blocked("Movie playback is disabled in hardcore mode.");
+            return;
+        }
         let Some(path) = rfd::FileDialog::new()
             .set_title("Open Movie")
-            .add_filter("TAS Movie", &["acgb", "acgbin", "bk2"])
+            .add_filter("TAS Movie", &["acgb", "acgbin", "bk2", "vbm"])
             .pick_file()
         else {
             return;
@@ -2919,13 +3587,21 @@ impl App {
             .and_then(|e| e.to_str())
             .map_or(false, |e| e.eq_ignore_ascii_case("bk2"))
             || data.starts_with(b"PK\x03\x04");
+        let is_vbm = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case("vbm"))
+            || data.starts_with(b"VBM\x1A");
         let mv = if is_bk2 {
             accugb::movie::Movie::from_bk2_bytes(&data, self.current_sync_block())
+        } else if is_vbm {
+            accugb::movie::Movie::from_vbm_bytes(&data, self.current_sync_block())
         } else {
             accugb::movie::Movie::from_bytes(&data)
         };
         let Some(mv) = mv else {
-            self.movie_alert = Some("Not a valid .acgb, .acgbin, or .bk2 movie.".to_string());
+            self.movie_alert =
+                Some("Not a valid .acgb, .acgbin, .bk2, or .vbm movie.".to_string());
             return;
         };
         let mut warnings = Vec::new();
@@ -2935,7 +3611,7 @@ impl App {
                 warnings.push("ROM checksum mismatch — this ROM may not be the one the movie was recorded with.".to_string());
             }
         }
-        if is_bk2 {
+        if is_bk2 || is_vbm {
             self.console_setting = match mv.sync.console_kind {
                 1 => ConsoleKind::Dmg,
                 2 => ConsoleKind::Sgb,
@@ -2981,8 +3657,16 @@ impl App {
         if mv.sync.rtc_mode == 1 {
             warnings.push("Movie was recorded with Sync-to-System RTC; playback may desync.".to_string());
         }
+        if mv.vbm_savestate_start {
+            warnings.push("Movie starts from a VBA savestate; starting from power-on instead, playback may desync.".to_string());
+        }
         if let Some(rom_path) = self.rom_path.clone() {
             self.load_rom_path_inner(rom_path, !mv.skip_disk_sram);
+        }
+        if !mv.embedded_sram.is_empty() {
+            if let Some(emu) = &mut self.emu {
+                emu.bus.load_cartridge_save_data(&mv.embedded_sram);
+            }
         }
         self.movie = Some(mv);
         self.movie_path = Some(path);
@@ -3348,6 +4032,13 @@ impl App {
     fn toggle_pause(&mut self) {
         if self.emu.is_none() {
             return;
+        }
+        if self.ra_hardcore() {
+            if let Some(client) = &self.ra_client {
+                if !client.can_pause() {
+                    return;
+                }
+            }
         }
         self.restore_run_ahead();
         self.paused = !self.paused;
@@ -3832,6 +4523,10 @@ impl App {
 
 
     fn next_macro_byte(&mut self) -> Option<u8> {
+        if self.ra_hardcore() {
+            self.macro_playing = None;
+            return None;
+        }
         let (idx, pos) = self.macro_playing?;
         let Some(m) = self.tas_macros.get(idx) else {
             self.macro_playing = None;
@@ -3851,7 +4546,7 @@ impl App {
     }
 
     fn run_script_for_frame(&mut self) {
-        if !self.tas_script.running {
+        if self.ra_hardcore() || !self.tas_script.running {
             return;
         }
         let Some(emu) = &mut self.emu else {
@@ -3910,6 +4605,10 @@ impl App {
     }
 
     fn debug_step_frame(&mut self) {
+        if self.ra_hardcore() {
+            self.ra_blocked("Frame advance is disabled in hardcore mode.");
+            return;
+        }
         self.restore_run_ahead();
         let macro_byte = self.next_macro_byte();
         if self.emu.is_some() {
@@ -3980,6 +4679,11 @@ impl App {
                     self.movie_read_only,
                     &mut self.movie_alert,
                 );
+                if let Some(client) = &self.ra_client {
+                    if client.game_loaded() {
+                        client.do_frame();
+                    }
+                }
             }
             self.presented_frames += 1;
             self.video_dirty = true;
@@ -4018,7 +4722,7 @@ impl App {
     fn sync_game_genie_patches(&mut self) {
         let mut desired: Vec<(u16, u8, Option<u8>)> = Vec::new();
         for entry in &self.cheats {
-            if entry.enabled {
+            if entry.enabled && !self.ra_hardcore() {
                 if let Some(ParsedCheat::RomPatch { addr, value, check }) =
                     parse_cheat(&entry.code)
                 {
@@ -4172,6 +4876,10 @@ impl App {
     }
 
     fn load_bess_dialog(&mut self) {
+        if self.ra_hardcore() {
+            self.ra_blocked("Loading save states is disabled in hardcore mode.");
+            return;
+        }
         let mut dialog = rfd::FileDialog::new()
             .set_title("Load BESS State")
             .add_filter("BESS State", &["bess", "state"]);
@@ -4192,6 +4900,11 @@ impl App {
                 self.rewind_states.clear();
         self.run_ahead_snapshot = None;
                 self.rewind_last_presented = self.presented_frames;
+                if let Some(client) = &self.ra_client {
+                    if client.game_loaded() {
+                        client.deserialize_progress(None);
+                    }
+                }
             }
         }
     }
@@ -4251,10 +4964,14 @@ fn detached_window<F>(
     let viewport_id = egui::ViewportId::from_hash_of(id);
     let size_id = egui::Id::new("detached_window_size").with(viewport_id);
     let content_h_id = egui::Id::new("detached_window_content_h").with(viewport_id);
+    let actual_id = egui::Id::new("detached_window_actual_size").with(viewport_id);
+    let grow_only_id = egui::Id::new("detached_window_grow_only").with(viewport_id);
     if !*open {
         ctx.data_mut(|d| {
             d.remove::<egui::Vec2>(size_id);
             d.remove::<f32>(content_h_id);
+            d.remove::<egui::Vec2>(actual_id);
+            d.remove::<bool>(grow_only_id);
         });
         return;
     }
@@ -4282,10 +4999,15 @@ fn detached_window<F>(
             let mut frame = egui::Frame::central_panel(&ctx.style());
             let margin = frame.inner_margin.sum();
             let is_sizing_pass = cached_size.is_none();
+            let prev_actual_size: Option<egui::Vec2> = ctx.data(|d| d.get_temp(actual_id));
+            let actual_now = ctx.content_rect().size();
+            if actual_now.x > 1.0 && actual_now.y > 1.0 {
+                ctx.data_mut(|d| d.insert_temp(actual_id, actual_now));
+            }
             let zoom_scale = if let Some(base) = cached_size {
                 let actual = ctx.content_rect().size();
                 if actual.x > 1.0 && actual.y > 1.0 && base.x > 1.0 && base.y > 1.0 {
-                    (actual.x / base.x).min(actual.y / base.y).sqrt().clamp(0.85, 1.75)
+                    (actual.x / base.x).min(actual.y / base.y).sqrt().clamp(0.5, 1.75)
                 } else {
                     1.0
                 }
@@ -4311,6 +5033,10 @@ fn detached_window<F>(
                 next.spacing.icon_spacing *= zoom_scale;
                 next.spacing.combo_width *= zoom_scale;
                 next.spacing.text_edit_width *= zoom_scale;
+                #[cfg(debug_assertions)]
+                {
+                    next.debug.show_unaligned = false;
+                }
                 ctx.set_style(next);
                 frame.inner_margin = egui::Margin {
                     left: (frame.inner_margin.left as f32 * zoom_scale).round() as i8,
@@ -4327,6 +5053,7 @@ fn detached_window<F>(
             ctx.data_mut(|d| d.insert_temp(zoom_id, zoom_scale));
             if let Some(f) = contents.take() {
                 let mut desired_size_update: Option<egui::Vec2> = None;
+                let mut resize_override: Option<egui::Vec2> = None;
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     if is_sizing_pass {
                         let max_rect = egui::Rect::from_min_size(
@@ -4343,7 +5070,19 @@ fn detached_window<F>(
                                 f(ui);
                             },
                         );
-                        desired_size_update = Some((resp.response.rect.size() + margin).ceil());
+                        let measured_size = (resp.response.rect.size() + margin).ceil();
+                        desired_size_update = Some(measured_size);
+                        let grow_only: bool =
+                            ui.ctx().data(|d| d.get_temp(grow_only_id)).unwrap_or(false);
+                        if grow_only {
+                            ui.ctx().data_mut(|d| d.remove::<bool>(grow_only_id));
+                            if let Some(prev_actual) = prev_actual_size {
+                                resize_override = Some(egui::vec2(
+                                    measured_size.x.max(prev_actual.x),
+                                    measured_size.y.max(prev_actual.y),
+                                ));
+                            }
+                        }
                     } else {
                         let avail_h = ui.available_height();
                         let last_h: f32 = ui
@@ -4370,7 +5109,9 @@ fn detached_window<F>(
                 });
                 if let Some(desired_size) = desired_size_update {
                     ctx.data_mut(|d| d.insert_temp(size_id, desired_size));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(desired_size));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        resize_override.unwrap_or(desired_size),
+                    ));
                     ctx.request_repaint();
                 }
             } else {
@@ -4496,14 +5237,11 @@ fn settings_row(
     scale: f32,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let font_id = egui::FontId::new(
-        BASE_UI_FONT_SIZE * scale,
-        egui::FontFamily::Name("early_gameboy".into()),
-    );
+    let font_id = egui::FontSelection::Default.resolve(ui.style());
     let text_size = ui
         .fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(), font_id, egui::Color32::WHITE))
         .size();
-    let column_w = SETTINGS_LABEL_WIDTH * scale;
+    let column_w = (SETTINGS_LABEL_WIDTH * scale).max(text_size.x + 8.0);
     let min_row_w = column_w + SETTINGS_ROW_GAP * scale + SETTINGS_FIELD_WIDTH * scale;
     let row_w = if ui.is_sizing_pass() {
         min_row_w
@@ -4632,6 +5370,37 @@ fn square_visuals(theme: ThemeKind) -> egui::Visuals {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.restore_run_ahead();
+        #[cfg(windows)]
+        if self.ra_hwnd == 0 {
+            use raw_window_handle::HasWindowHandle;
+            if let Ok(handle) = _frame.window_handle() {
+                if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    self.ra_hwnd = win32.hwnd.get() as usize;
+                }
+            }
+        }
+        self.ra_poll(ctx);
+        #[cfg(windows)]
+        if self.ra_hwnd != 0 && !self.ra_raintegration_requested {
+            self.ra_try_load_raintegration();
+        }
+        #[cfg(windows)]
+        if !self.ra_auto_login_done
+            && (self.ra_raintegration_loaded || self.ra_raintegration_failed)
+        {
+            self.ra_auto_login();
+        }
+        if self.ra_hardcore() {
+            self.show_debug_window = false;
+            self.show_disasm_window = false;
+            self.show_ppu_window = false;
+            self.show_ram_search_window = false;
+            self.show_ram_watch_window = false;
+            self.show_script_window = false;
+            self.show_tas_window = false;
+            self.show_cheats_window = false;
+            self.macro_playing = None;
+        }
         let prof_tick_start = Instant::now();
         if self.prof_on {
             self.prof_period_ns += prof_tick_start
@@ -4930,6 +5699,12 @@ impl eframe::App for App {
         } else {
             self.settings.speed_percent
         };
+        let ra_hardcore_now = self.ra_hardcore();
+        let effective_speed = if ra_hardcore_now {
+            effective_speed.max(100)
+        } else {
+            effective_speed
+        };
         let effective_frame_duration = Duration::from_nanos(
             (self.frame_duration.as_nanos() * 100 / effective_speed.max(1) as u128) as u64,
         );
@@ -4944,8 +5719,20 @@ impl eframe::App for App {
         if self.prof_on && resynced {
             self.prof_resyncs += 1;
         }
-        let effective_paused = self.paused
-            || (self.settings.pause_on_lost_focus && !focused_now && self.emu.is_some());
+        let focus_pause_wanted =
+            self.settings.pause_on_lost_focus && !focused_now && self.emu.is_some();
+        if focus_pause_wanted && !self.ra_prev_focus_wanted && self.ra_hardcore() {
+            let can_pause = self
+                .ra_client
+                .as_ref()
+                .map_or(true, |client| client.can_pause());
+            self.ra_focus_pause_denied = !can_pause;
+        }
+        if !focus_pause_wanted {
+            self.ra_focus_pause_denied = false;
+        }
+        self.ra_prev_focus_wanted = focus_pause_wanted;
+        let effective_paused = self.paused || (focus_pause_wanted && !self.ra_focus_pause_denied);
         let mut frames_run = if self.emu.is_some() && !effective_paused {
             frames_to_run
         } else {
@@ -5039,6 +5826,9 @@ impl eframe::App for App {
                             host.joypad_override
                         };
                         for (addr, v) in writes {
+                            if ra_hardcore_now {
+                                break;
+                            }
                             match addr {
                                 0xA000..=0xBFFF => emu.bus.cheat_write_sram(sram_bank as u8, addr, v),
                                 0xC000..=0xDFFF => emu.bus.cheat_write_wram(wram_bank, addr, v),
@@ -5071,7 +5861,8 @@ impl eframe::App for App {
                     } {
                         if self.breakpoint_skip_once {
                             self.breakpoint_skip_once = false;
-                        } else if !self.settings.breakpoints.is_empty()
+                        } else if !ra_hardcore_now
+                            && !self.settings.breakpoints.is_empty()
                             && self.settings.breakpoints.contains(&emu.cpu.pc)
                         {
                             hit_breakpoint = true;
@@ -5133,7 +5924,8 @@ impl eframe::App for App {
                                 break;
                             }
                         }
-                        if emu.bus.take_watch_hit().is_some() {
+                        let watch_hit = emu.bus.take_watch_hit();
+                        if !ra_hardcore_now && watch_hit.is_some() {
                             hit_watchpoint = true;
                             break;
                         }
@@ -5160,6 +5952,11 @@ impl eframe::App for App {
                     );
                     ran += 1;
                     self.presented_frames += 1;
+                    if let Some(client) = &self.ra_client {
+                        if client.game_loaded() {
+                            client.do_frame();
+                        }
+                    }
                     if ran > scheduled {
                         self.next_frame += effective_frame_duration;
                         scheduled = ran;
@@ -5182,6 +5979,9 @@ impl eframe::App for App {
                     self.prof_emu_ns += prof_emu_t0.elapsed().as_nanos();
                 }
                 for entry in &self.cheats {
+                    if ra_hardcore_now {
+                        break;
+                    }
                     if !entry.enabled {
                         continue;
                     }
@@ -5201,8 +6001,12 @@ impl eframe::App for App {
                 if self.settings.autosave_sram {
                     save_battery_ram(&self.sav_path, &mut emu.bus);
                 }
-                if self.presented_frames != self.rewind_last_presented {
-                    let snap = emu.bus.snapshot_bytes(&emu.cpu);
+                if !ra_hardcore_now && self.presented_frames != self.rewind_last_presented {
+                    let snap = snapshot_bytes_with_ra(
+                        self.ra_client.as_ref(),
+                        &emu.bus,
+                        &emu.cpu,
+                    );
                     self.rewind_states.push_back(snap);
                     while self.rewind_states.len() > 360 {
                         self.rewind_states.pop_front();
@@ -5217,6 +6021,14 @@ impl eframe::App for App {
                 }
             }
             self.sync_game_genie_patches();
+        }
+        if effective_paused && self.ra_last_idle.elapsed() >= Duration::from_secs(1) {
+            if let Some(client) = &self.ra_client {
+                if client.game_loaded() {
+                    client.idle();
+                }
+            }
+            self.ra_last_idle = Instant::now();
         }
 
         let print_jobs = match &mut self.emu {
@@ -5238,9 +6050,14 @@ impl eframe::App for App {
             && frames_run > 0
             && self.movie.is_none()
             && !effective_paused
+            && !ra_hardcore_now
         {
             if let Some(emu) = &mut self.emu {
-                self.run_ahead_snapshot = Some(emu.bus.snapshot_bytes(&emu.cpu));
+                self.run_ahead_snapshot = Some(snapshot_bytes_with_ra(
+                    self.ra_client.as_ref(),
+                    &emu.bus,
+                    &emu.cpu,
+                ));
                 let input = byte_to_states(emu.bus.frame_input_byte());
                 for _ in 0..self.settings.run_ahead_frames {
                     emu.bus.set_frame_input(input);
@@ -6026,6 +6843,57 @@ impl eframe::App for App {
                                 self.center_video_window = true;
                                 ui.close();
                             }
+                            if ui
+                                .add(
+                                    egui::Button::new("RA")
+                                        .wrap_mode(egui::TextWrapMode::Wrap)
+                                        .min_size(egui::vec2(item_width, 0.0)),
+                                )
+                                .clicked()
+                            {
+                                self.show_ra_window = true;
+                                self.center_ra_window = true;
+                                ui.close();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("Achievements")
+                                        .wrap_mode(egui::TextWrapMode::Wrap)
+                                        .min_size(egui::vec2(item_width, 0.0)),
+                                )
+                                .clicked()
+                            {
+                                self.show_ra_list_window = true;
+                                self.center_ra_list_window = true;
+                                ui.close();
+                            }
+                            for item in self.ra_raintegration_menu.clone() {
+                                if item.label.is_empty() {
+                                    ui.separator();
+                                    continue;
+                                }
+                                let clean_label = item.label.replace('&', "");
+                                let label = if item.checked {
+                                    format!("✓ {}", clean_label)
+                                } else {
+                                    clean_label
+                                };
+                                if ui
+                                    .add_enabled(
+                                        item.enabled,
+                                        egui::Button::new(label)
+                                            .wrap_mode(egui::TextWrapMode::Wrap)
+                                            .min_size(egui::vec2(item_width, 0.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    #[cfg(windows)]
+                                    if let Some(client) = &self.ra_client {
+                                        client.activate_raintegration_menu_item(item.id);
+                                    }
+                                    ui.close();
+                                }
+                            }
                         }
                     });
                 }
@@ -6308,6 +7176,99 @@ impl eframe::App for App {
                                 );
                             }
                         }
+                    }
+                }
+                {
+                    let now = Instant::now();
+                    self.ra_toasts.retain(|toast| toast.until > now);
+                    let toast_texts: Vec<String> = self
+                        .ra_toasts
+                        .iter()
+                        .map(|toast| format!("{}\n{}", toast.title, toast.body))
+                        .collect();
+                    let mut toast_y = panel_avail.min.y + 8.0;
+                    for text in toast_texts {
+                        let font_id = egui::FontId::new(
+                            12.0 * self.ui_font_size / BASE_UI_FONT_SIZE,
+                            egui::FontFamily::Name("early_gameboy".into()),
+                        );
+                        let galley = ui.fonts_mut(|fonts| {
+                            fonts.layout(
+                                text.clone(),
+                                font_id.clone(),
+                                egui::Color32::WHITE,
+                                f32::INFINITY,
+                            )
+                        });
+                        let text_size = galley.size();
+                        let pos = egui::pos2(panel_avail.max.x - 8.0, toast_y);
+                        let bg_rect = egui::Rect::from_min_size(
+                            egui::pos2(pos.x - text_size.x - 4.0, pos.y - 2.0),
+                            text_size + egui::vec2(8.0, 4.0),
+                        );
+                        ui.painter().rect_filled(
+                            bg_rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_black_alpha(180),
+                        );
+                        ui.painter().text(
+                            pos,
+                            egui::Align2::RIGHT_TOP,
+                            text,
+                            font_id,
+                            egui::Color32::WHITE,
+                        );
+                        toast_y += text_size.y + 12.0;
+                    }
+                }
+                {
+                    let mut overlay_lines: Vec<String> = self
+                        .ra_trackers
+                        .iter()
+                        .map(|(id, display)| match self.ra_lboard_titles.get(id) {
+                            Some(title) if !title.is_empty() => format!("{title}: {display}"),
+                            _ => display.clone(),
+                        })
+                        .collect();
+                    if let Some(challenge) = &self.ra_challenge_overlay {
+                        overlay_lines.push(challenge.clone());
+                    }
+                    if let Some(progress) = &self.ra_progress_overlay {
+                        overlay_lines.push(progress.clone());
+                    }
+                    let mut overlay_y = panel_avail.min.y + 8.0;
+                    for text in overlay_lines {
+                        let font_id = egui::FontId::new(
+                            12.0 * self.ui_font_size / BASE_UI_FONT_SIZE,
+                            egui::FontFamily::Name("early_gameboy".into()),
+                        );
+                        let galley = ui.fonts_mut(|fonts| {
+                            fonts.layout(
+                                text.clone(),
+                                font_id.clone(),
+                                egui::Color32::WHITE,
+                                f32::INFINITY,
+                            )
+                        });
+                        let text_size = galley.size();
+                        let pos = egui::pos2(panel_avail.center().x, overlay_y);
+                        let bg_rect = egui::Rect::from_min_size(
+                            egui::pos2(pos.x - text_size.x / 2.0 - 4.0, pos.y - 2.0),
+                            text_size + egui::vec2(8.0, 4.0),
+                        );
+                        ui.painter().rect_filled(
+                            bg_rect,
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_black_alpha(160),
+                        );
+                        ui.painter().text(
+                            pos,
+                            egui::Align2::CENTER_TOP,
+                            text,
+                            font_id,
+                            egui::Color32::WHITE,
+                        );
+                        overlay_y += text_size.y + 12.0;
                     }
                 }
                 if self.settings.show_fps == ShowFps::Overlay {
@@ -6605,6 +7566,8 @@ impl eframe::App for App {
             self.show_ram_watch_window,
             self.show_script_window,
             self.show_gbs_window,
+            self.show_ra_window,
+            self.show_ra_list_window,
         ]
         .iter()
         .filter(|&&open| open)
@@ -8684,7 +9647,8 @@ impl eframe::App for App {
             if let (Some(emu), Some(mv)) = (&self.emu, &self.movie) {
                 let id = self.next_branch_id;
                 self.next_branch_id += 1;
-                let snapshot_bytes = emu.bus.snapshot_bytes(&emu.cpu);
+                let snapshot_bytes =
+                    snapshot_bytes_with_ra(self.ra_client.as_ref(), &emu.bus, &emu.cpu);
                 self.tas_branches.push(TasBranch {
                     id,
                     parent: self.active_branch,
@@ -8707,9 +9671,16 @@ impl eframe::App for App {
             }
         }
         if let Some(id) = tas_switch_branch {
-            if let Some(b) = self.tas_branches.iter().find(|b| b.id == id).cloned() {
+            if self.ra_hardcore() {
+                self.ra_blocked("Loading save states is disabled in hardcore mode.");
+            } else if let Some(b) = self.tas_branches.iter().find(|b| b.id == id).cloned() {
                 if let Some(emu) = &mut self.emu {
-                    if emu.bus.restore_snapshot_bytes(&mut emu.cpu, &b.snapshot_bytes) {
+                    if restore_snapshot_with_ra(
+                        self.ra_client.as_ref(),
+                        &mut emu.bus,
+                        &mut emu.cpu,
+                        &b.snapshot_bytes,
+                    ) {
                         self.movie = Some(b.movie);
                         self.movie_frame = b.frame;
                         self.active_branch = Some(id);
@@ -8746,12 +9717,20 @@ impl eframe::App for App {
             self.movie_stop();
         }
         if tas_rewind {
+            let ra_hardcore_now = self.ra_hardcore();
             if let Some(bytes) = self.rewind_states.pop_back() {
                 if let Some(emu) = &mut self.emu {
-                    emu.bus.restore_snapshot_bytes(&mut emu.cpu, &bytes);
-                    self.paused = true;
-                    self.video_dirty = true;
-                    self.rewind_last_presented = self.presented_frames;
+                    if !ra_hardcore_now {
+                        restore_snapshot_with_ra(
+                            self.ra_client.as_ref(),
+                            &mut emu.bus,
+                            &mut emu.cpu,
+                            &bytes,
+                        );
+                        self.paused = true;
+                        self.video_dirty = true;
+                        self.rewind_last_presented = self.presented_frames;
+                    }
                 }
             }
         }
@@ -9294,12 +10273,20 @@ impl eframe::App for App {
             self.filter_debug_search(changed);
         }
         if debug_rewind_held {
+            let ra_hardcore_now = self.ra_hardcore();
             if let Some(bytes) = self.rewind_states.pop_back() {
                 if let Some(emu) = &mut self.emu {
-                    emu.bus.restore_snapshot_bytes(&mut emu.cpu, &bytes);
-                    self.paused = true;
-                    self.video_dirty = true;
-                    self.rewind_last_presented = self.presented_frames;
+                    if !ra_hardcore_now {
+                        restore_snapshot_with_ra(
+                            self.ra_client.as_ref(),
+                            &mut emu.bus,
+                            &mut emu.cpu,
+                            &bytes,
+                        );
+                        self.paused = true;
+                        self.video_dirty = true;
+                        self.rewind_last_presented = self.presented_frames;
+                    }
                 }
             }
         }
@@ -10346,6 +11333,370 @@ impl eframe::App for App {
 
         self.draw_gbs_window(&ctx);
 
+        let ra_user = self.ra_client.as_ref().and_then(|c| c.user_info());
+        let ra_fingerprint = format!(
+            "{}|{}|{}",
+            self.settings.ra_enabled,
+            ra_user.is_some(),
+            self.ra_status
+        );
+        if ra_fingerprint != self.ra_window_fingerprint {
+            let old_fingerprint =
+                std::mem::replace(&mut self.ra_window_fingerprint, ra_fingerprint);
+            let mut old_parts = old_fingerprint.splitn(3, '|');
+            let old_enabled = old_parts.next() == Some("true");
+            let old_logged_in = old_parts.next() == Some("true");
+            let old_status = old_parts.next().unwrap_or("");
+            let grew = self.settings.ra_enabled
+                && (old_enabled != self.settings.ra_enabled
+                    || old_logged_in != ra_user.is_some()
+                    || old_status != self.ra_status);
+            if grew {
+                let ra_vp = egui::ViewportId::from_hash_of("show_ra_window");
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("detached_window_grow_only").with(ra_vp),
+                        true,
+                    );
+                    d.remove::<egui::Vec2>(
+                        egui::Id::new("detached_window_size").with(ra_vp),
+                    );
+                    d.remove::<f32>(
+                        egui::Id::new("detached_window_content_h").with(ra_vp),
+                    );
+                });
+                ctx.request_repaint();
+            }
+        }
+        let mut ra_login_click = false;
+        let mut ra_logout_click = false;
+        let mut ra_enabled_now: Option<bool> = None;
+        let mut ra_hardcore_now: Option<bool> = None;
+        detached_window(
+            &ctx,
+            "show_ra_window", "RetroAchievements",
+            &mut self.show_ra_window,
+            &mut self.center_ra_window,
+            cascade_offset,
+            |ui| {
+                let scale = effective_ui_scale(ui, self.ui_font_size / BASE_UI_FONT_SIZE);
+                ui.set_min_size(egui::vec2(
+                    (SETTINGS_LABEL_WIDTH + SETTINGS_ROW_GAP + SETTINGS_FIELD_WIDTH) * scale,
+                    0.0,
+                ));
+                let enabled_before = self.settings.ra_enabled;
+                settings_row(ui, "RetroAchievements:", scale, |ui| {
+                    egui::ComboBox::from_id_salt("ra_enabled")
+                        .width(SETTINGS_FIELD_WIDTH * scale)
+                        .selected_text(if self.settings.ra_enabled {
+                            "On"
+                        } else {
+                            "Off"
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut self.settings.ra_enabled, true, "On")
+                                .clicked()
+                            {
+                                save_settings(&self.settings);
+                            }
+                            if ui
+                                .selectable_value(&mut self.settings.ra_enabled, false, "Off")
+                                .clicked()
+                            {
+                                save_settings(&self.settings);
+                            }
+                        });
+                });
+                if self.settings.ra_enabled != enabled_before {
+                    ra_enabled_now = Some(self.settings.ra_enabled);
+                }
+                if RA_HARDCORE_AVAILABLE {
+                    let hardcore_before = self.settings.ra_hardcore;
+                    settings_row(ui, "Hardcore:", scale, |ui| {
+                        egui::ComboBox::from_id_salt("ra_hardcore")
+                            .width(SETTINGS_FIELD_WIDTH * scale)
+                            .selected_text(if self.settings.ra_hardcore {
+                                "On"
+                            } else {
+                                "Off"
+                            })
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(&mut self.settings.ra_hardcore, true, "On")
+                                    .clicked()
+                                {
+                                    save_settings(&self.settings);
+                                }
+                                if ui
+                                    .selectable_value(&mut self.settings.ra_hardcore, false, "Off")
+                                    .clicked()
+                                {
+                                    save_settings(&self.settings);
+                                }
+                            });
+                    });
+                    if self.settings.ra_hardcore != hardcore_before {
+                        ra_hardcore_now = Some(self.settings.ra_hardcore);
+                    }
+                }
+                if self.settings.ra_enabled {
+                    if let Some(user) = &ra_user {
+                        ui.label(format!(
+                            "Logged in as {} ({} pts)",
+                            if user.display_name.is_empty() {
+                                user.username.as_str()
+                            } else {
+                                user.display_name.as_str()
+                            },
+                            user.score
+                        ));
+                        if ui.button("Log Out").clicked() {
+                            ra_logout_click = true;
+                        }
+                        if ui.button("View Achievements").clicked() {
+                            self.show_ra_list_window = true;
+                            self.center_ra_list_window = true;
+                        }
+                    } else {
+                        settings_row(ui, "Username:", scale, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ra_username_text)
+                                    .desired_width(SETTINGS_FIELD_WIDTH * scale),
+                            );
+                        });
+                        settings_row(ui, "Password:", scale, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ra_password_text)
+                                    .password(!self.ra_show_password)
+                                    .desired_width(SETTINGS_FIELD_WIDTH * scale),
+                            );
+                        });
+                        settings_row(ui, "Show Password:", scale, |ui| {
+                            egui::ComboBox::from_id_salt("ra_show_password")
+                                .width(SETTINGS_FIELD_WIDTH * scale)
+                                .selected_text(if self.ra_show_password {
+                                    "On"
+                                } else {
+                                    "Off"
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.ra_show_password, true, "On");
+                                    ui.selectable_value(&mut self.ra_show_password, false, "Off");
+                                });
+                        });
+                        let can_login = !self.ra_login_pending
+                            && !self.ra_username_text.trim().is_empty()
+                            && !self.ra_password_text.is_empty();
+                        if ui
+                            .add_enabled(can_login, egui::Button::new("Login"))
+                            .clicked()
+                        {
+                            ra_login_click = true;
+                        }
+                        if self.ra_login_pending {
+                            ui.label("Logging in...");
+                        }
+                    }
+                    if !self.ra_status.is_empty() {
+                        ui.label(&self.ra_status);
+                    }
+                } else {
+                    ui.add_space(96.0 * scale);
+                }
+            },
+        );
+        if let Some(enabled) = ra_hardcore_now {
+            if let Some(client) = &self.ra_client {
+                client.set_hardcore_enabled(enabled);
+            }
+        }
+        if let Some(enabled) = ra_enabled_now {
+            if !enabled {
+                self.ra_unload_game();
+                if let Some(client) = &self.ra_client {
+                    client.logout();
+                }
+                self.ra_client = None;
+                self.ra_login_pending = false;
+                self.ra_raintegration_requested = false;
+                self.ra_raintegration_loaded = false;
+                self.ra_raintegration_failed = false;
+                self.ra_auto_login_done = false;
+                self.ra_raintegration_menu.clear();
+            } else {
+                self.ra_auto_login();
+            }
+        }
+        if ra_login_click && self.ra_ensure_client() {
+            let username = self.ra_username_text.trim().to_owned();
+            let password = self.ra_password_text.clone();
+            if let Some(client) = &self.ra_client {
+                client.begin_login_with_password(&username, &password);
+            }
+            self.ra_login_pending = true;
+            self.ra_status = "Logging in to RetroAchievements...".to_owned();
+        }
+        if ra_logout_click {
+            self.ra_unload_game();
+            if let Some(client) = &self.ra_client {
+                client.logout();
+            }
+            self.settings.ra_token.clear();
+            save_settings(&self.settings);
+            self.ra_password_text.clear();
+            self.ra_login_pending = false;
+            self.ra_status = "Logged out.".to_owned();
+        }
+        let ra_list_game = self.ra_client.as_ref().and_then(|c| c.game_info());
+        let ra_list_summary = self
+            .ra_client
+            .as_ref()
+            .map_or_else(Default::default, |c| c.game_summary());
+        let ra_list_rp = self
+            .ra_client
+            .as_ref()
+            .map_or_else(String::new, |c| c.rich_presence());
+        let ra_buckets = match &self.ra_client {
+            Some(client) if client.game_loaded() => {
+                client.achievement_list(self.settings.ra_show_unofficial)
+            }
+            _ => Vec::new(),
+        };
+        let mut ra_textures: HashMap<String, egui::TextureHandle> = HashMap::new();
+        for bucket in &ra_buckets {
+            for ach in &bucket.achievements {
+                let url = if ach.unlocked {
+                    &ach.badge_url
+                } else {
+                    &ach.badge_locked_url
+                };
+                let key = format!(
+                    "{}{}.png",
+                    ach.badge_name,
+                    if ach.unlocked { "" } else { "_lock" }
+                );
+                if let Some(texture) = self.ra_texture_for(&ctx, url, &key) {
+                    ra_textures.insert(key, texture);
+                }
+            }
+        }
+        detached_window(
+            &ctx,
+            "show_ra_list_window", "Achievements",
+            &mut self.show_ra_list_window,
+            &mut self.center_ra_list_window,
+            cascade_offset,
+            |ui| {
+                let scale = effective_ui_scale(ui, self.ui_font_size / BASE_UI_FONT_SIZE);
+                ui.set_min_size(egui::vec2(440.0 * scale, 0.0));
+                if ra_list_game.is_none() {
+                    ui.label("Log in and load a game to view its achievements.");
+                } else {
+                    if let Some(game) = &ra_list_game {
+                        ui.label(egui::RichText::new(&game.title).strong());
+                    }
+                    ui.label(format!(
+                        "You have {} of {} achievements unlocked",
+                        ra_list_summary.num_unlocked_achievements,
+                        ra_list_summary.num_core_achievements
+                    ));
+                    if !ra_list_rp.is_empty() {
+                        ui.label(&ra_list_rp);
+                    }
+                    settings_row(ui, "Show Unofficial:", scale, |ui| {
+                        egui::ComboBox::from_id_salt("ra_show_unofficial")
+                            .width(SETTINGS_FIELD_WIDTH * scale)
+                            .selected_text(if self.settings.ra_show_unofficial {
+                                "On"
+                            } else {
+                                "Off"
+                            })
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.ra_show_unofficial,
+                                        true,
+                                        "On",
+                                    )
+                                    .clicked()
+                                {
+                                    save_settings(&self.settings);
+                                }
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.ra_show_unofficial,
+                                        false,
+                                        "Off",
+                                    )
+                                    .clicked()
+                                {
+                                    save_settings(&self.settings);
+                                }
+                            });
+                    });
+                    let icon_size = egui::vec2(32.0 * scale, 32.0 * scale);
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0 * scale)
+                        .show(ui, |ui| {
+                            for bucket in &ra_buckets {
+                                ui.label(egui::RichText::new(&bucket.label).strong());
+                                for ach in &bucket.achievements {
+                                    ui.horizontal(|ui| {
+                                        let key = format!(
+                                            "{}{}.png",
+                                            ach.badge_name,
+                                            if ach.unlocked { "" } else { "_lock" }
+                                        );
+                                        match ra_textures.get(&key) {
+                                            Some(texture) => {
+                                                ui.add(
+                                                    egui::Image::new(
+                                                        egui::load::SizedTexture::new(
+                                                            texture.id(),
+                                                            icon_size,
+                                                        ),
+                                                    )
+                                                    .fit_to_exact_size(icon_size),
+                                                );
+                                            }
+                                            None => {
+                                                ui.allocate_space(icon_size);
+                                            }
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.label(format!(
+                                                "{} (+{} pts)",
+                                                ach.title, ach.points
+                                            ));
+                                            if !ach.description.is_empty() {
+                                                ui.label(&ach.description);
+                                            }
+                                            let mut meta: Vec<String> = Vec::new();
+                                            if ach.unlocked {
+                                                meta.push("Unlocked".to_owned());
+                                            }
+                                            if ach.measured_percent > 0.0
+                                                && !ach.measured_progress.is_empty()
+                                            {
+                                                meta.push(ach.measured_progress.clone());
+                                            }
+                                            if ach.category & 2 != 0 {
+                                                meta.push("Unofficial".to_owned());
+                                            }
+                                            if !meta.is_empty() {
+                                                ui.label(meta.join(" • "));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(6.0 * scale);
+                                }
+                            }
+                        });
+                }
+            },
+        );
+
         let mut link_listen = false;
         let mut link_connect = false;
         let mut link_disconnect = false;
@@ -10543,7 +11894,10 @@ fn save_game_profile(crc32: u32, settings: &Settings) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, format_settings(settings));
+    let mut settings = settings.clone();
+    settings.ra_username.clear();
+    settings.ra_token.clear();
+    let _ = fs::write(path, format_settings(&settings));
 }
 
 fn remove_game_profile(crc32: u32) {
@@ -10858,6 +12212,14 @@ fn parse_settings_text(text: &str, mut settings: Settings) -> Settings {
                     settings.run_ahead_frames = n.min(2);
                 }
             }
+            ("ra_enabled", "true") => settings.ra_enabled = true,
+            ("ra_enabled", "false") => settings.ra_enabled = false,
+            ("ra_username", value) => settings.ra_username = value.to_owned(),
+            ("ra_token", value) => settings.ra_token = value.to_owned(),
+            ("ra_hardcore", "true") => settings.ra_hardcore = true,
+            ("ra_hardcore", "false") => settings.ra_hardcore = false,
+            ("ra_show_unofficial", "true") => settings.ra_show_unofficial = true,
+            ("ra_show_unofficial", "false") => settings.ra_show_unofficial = false,
             ("borders_directory", value) => settings.borders_directory = value.to_owned(),
             ("gb_colors_file", value) => settings.gb_colors_file = value.to_owned(),
             ("gbc_lut_file", value) => settings.gbc_lut_file = value.to_owned(),
@@ -11040,6 +12402,14 @@ fn format_settings(settings: &Settings) -> String {
     text.push_str(&format!("show_tas_hud={}\n", settings.show_tas_hud));
     text.push_str(&format!("show_watch_hud={}\n", settings.show_watch_hud));
     text.push_str(&format!("run_ahead_frames={}\n", settings.run_ahead_frames));
+    text.push_str(&format!("ra_enabled={}\n", settings.ra_enabled));
+    text.push_str(&format!("ra_username={}\n", settings.ra_username));
+    text.push_str(&format!("ra_token={}\n", settings.ra_token));
+    text.push_str(&format!("ra_hardcore={}\n", settings.ra_hardcore));
+    text.push_str(&format!(
+        "ra_show_unofficial={}\n",
+        settings.ra_show_unofficial
+    ));
     text.push_str(&format!("fullscreen={}\n", settings.fullscreen));
     text.push_str(&format!("debug_profile={}\n", settings.debug_profile));
     text.push_str(&format!("breakpoint_count={}\n", settings.breakpoints.len()));
@@ -11565,7 +12935,7 @@ fn main() {
     if check_updates_on_startup {
         spawn_update_check(Arc::clone(&update_check_state));
     }
-    let app = App {
+    let mut app = App {
         emu: None,
         sav_path: PathBuf::new(),
         serial_cursor: 0,
@@ -11611,6 +12981,34 @@ fn main() {
         center_video_window: false,
         show_link_window: false,
         center_link_window: false,
+        show_ra_window: false,
+        center_ra_window: false,
+        show_ra_list_window: false,
+        center_ra_list_window: false,
+        ra_images: HashMap::new(),
+        ra_image_pending: HashMap::new(),
+        ra_trackers: Vec::new(),
+        ra_lboard_titles: HashMap::new(),
+        ra_progress_overlay: None,
+        ra_challenge_overlay: None,
+        ra_client: None,
+        ra_username_text: settings.ra_username.clone(),
+        ra_password_text: String::new(),
+        ra_show_password: false,
+        ra_status: String::new(),
+        ra_login_pending: false,
+        ra_toasts: VecDeque::new(),
+        ra_rom_bytes: None,
+        ra_last_idle: Instant::now(),
+        ra_window_fingerprint: String::new(),
+        ra_prev_focus_wanted: false,
+        ra_focus_pause_denied: false,
+        ra_hwnd: 0,
+        ra_raintegration_requested: false,
+        ra_raintegration_loaded: false,
+        ra_raintegration_failed: false,
+        ra_auto_login_done: false,
+        ra_raintegration_menu: Vec::new(),
         show_cheats_window: false,
         center_cheats_window: false,
         show_debug_window: false,
@@ -11738,6 +13136,7 @@ fn main() {
         fps_start: Instant::now(),
         fps_frames: 0,
     };
+    app.ra_auto_login();
 
     let mut options = eframe::NativeOptions {
         viewport,

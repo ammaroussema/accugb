@@ -2114,6 +2114,56 @@ impl MemoryBus {
         self.read_raw(addr)
     }
 
+    pub fn ra_peek(&self, addr: u32) -> u8 {
+        if addr > 0xFFFF {
+            return 0;
+        }
+        let addr = addr as u16;
+        match addr {
+            0x0000..=0x00FF => {
+                if self.boot_rom_enabled {
+                    if let Some(boot) = &self.boot_rom {
+                        if let Some(&byte) = boot.get(addr as usize) {
+                            return byte;
+                        }
+                    }
+                }
+                self.cartridge.read_rom(addr)
+            }
+            0x0100..=0x01FF => self.cartridge.read_rom(addr),
+            0x0200..=0x08FF => {
+                if self.boot_rom_enabled {
+                    if let Some(boot) = &self.boot_rom {
+                        if let Some(&byte) = boot.get(addr as usize - BOOT_ROM_SIZE) {
+                            return byte;
+                        }
+                    }
+                }
+                self.cartridge.read_rom(addr)
+            }
+            0x0900..=0x7FFF => self.cartridge.read_rom(addr),
+            0x8000..=0x9FFF => self.vram[self.vram_offset(addr)],
+            0xA000..=0xBFFF => {
+                let saved = self.cartridge.last_read_open_bus.get();
+                let value = self.cartridge.read_ram(addr);
+                self.cartridge.last_read_open_bus.set(saved);
+                value
+            }
+            0xC000..=0xDFFF => self.wram[self.wram_offset(addr)],
+            0xE000..=0xFDFF => self.wram[self.wram_offset(addr)],
+            0xFE00..=0xFE9F => self.oam[(addr - 0xFE00) as usize],
+            0xFEA0..=0xFEFF => 0x00,
+            0xFF00..=0xFF7F => {
+                let saved = self.joypad_read_this_frame.get();
+                let value = self.read_io(addr);
+                self.joypad_read_this_frame.set(saved);
+                value
+            }
+            0xFF80..=0xFFFE => self.hram[(addr - 0xFF80) as usize],
+            0xFFFF => self.ie_reg,
+        }
+    }
+
     pub fn clear_if_bit(&mut self, bit: u8) {
         self.if_reg &= !(1 << bit);
     }

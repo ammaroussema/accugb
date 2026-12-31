@@ -16,6 +16,7 @@ pub mod ppu;
 pub mod printer;
 pub mod ram_search;
 pub mod ram_watch;
+pub mod ra;
 pub mod script;
 pub mod serial;
 pub mod shader;

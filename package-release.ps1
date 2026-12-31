@@ -130,6 +130,25 @@ if (Test-Path -LiteralPath $DataSource -PathType Container) {
     Write-Host "Copied data/ -> $PackageDir"
 }
 
+if ($TargetOS -eq "windows") {
+    $RaintegrationCandidates = @("RA_Integration.dll")
+    $RaintegrationDestName = "RA_Integration.dll"
+    if ($TargetTriple -like "*x86_64*") {
+        $RaintegrationCandidates = @("RA_Integration-x64.dll", "RA_Integration.dll")
+        $RaintegrationDestName = "RA_Integration-x64.dll"
+    } elseif ($TargetTriple -like "*aarch64*") {
+        $RaintegrationCandidates = @("RA_Integration-arm64.dll")
+        $RaintegrationDestName = "RA_Integration.dll"
+    }
+    $RaintegrationSource = $RaintegrationCandidates | ForEach-Object { Join-Path $ProjectRoot $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($RaintegrationSource) {
+        Copy-Item -LiteralPath $RaintegrationSource -Destination (Join-Path $PackageDir $RaintegrationDestName) -Force
+        Write-Host "Copied $RaintegrationDestName -> $PackageDir"
+    } else {
+        Write-Warning "No RA_Integration DLL for $TargetTriple in project root; package will ship without it"
+    }
+}
+
 $BootromsSource = Join-Path $ProjectRoot "bootroms"
 if (Test-Path -LiteralPath $BootromsSource -PathType Container) {
     Copy-Item -LiteralPath $BootromsSource -Destination $PackageDir -Recurse -Force

@@ -6,4 +6,37 @@ fn main() {
         res.set_icon("assets/accugb.ico");
         res.compile().unwrap();
     }
+    build_rcheevos();
+}
+
+fn build_rcheevos() {
+    let src_dir = std::path::Path::new("third_party/rcheevos/src");
+    let mut sources = Vec::new();
+    collect_c_sources(src_dir, &mut sources);
+    sources.retain(|p| p.file_name().map_or(true, |n| n != "rc_libretro.c"));
+    let mut build = cc::Build::new();
+    build
+        .warnings(false)
+        .define("RC_CLIENT_SUPPORTS_HASH", "1")
+        .include("third_party/rcheevos/include")
+        .files(&sources);
+    #[cfg(windows)]
+    build.define("RC_CLIENT_SUPPORTS_RAINTEGRATION", "1");
+    build.compile("rcheevos");
+    println!("cargo:rerun-if-changed=third_party/rcheevos");
+}
+
+fn collect_c_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_c_sources(&path, out);
+        } else if path.extension().map_or(false, |ext| ext == "c") {
+            out.push(path);
+        }
+    }
 }

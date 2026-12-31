@@ -69,7 +69,7 @@ output binaries are usually inside the `target` folder!!
 - `libv4l-dev`
 
 ```sh
-sudo apt install libasound2-dev libudev-dev libgtk-3-dev libwayland-dev libxkbcommon-dev libv4l-dev
+sudo apt install libasound2-dev libudev-dev libgtk-3-dev libwayland-dev libxkbcommon-dev libv4l-dev libssl-dev
 ```
 
 **macOS**: none beyond the Xcode Command Line Tools!!!

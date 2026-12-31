@@ -109,6 +109,8 @@ pub struct Movie {
     pub is_bk2: bool,
     pub is_gambatte_vblank: bool,
     pub skip_disk_sram: bool,
+    pub embedded_sram: Vec<u8>,
+    pub vbm_savestate_start: bool,
 }
 
 const PAD_GLYPHS: [char; 8] = ['R', 'L', 'U', 'D', 'A', 'B', 'S', 'T'];
@@ -153,6 +155,8 @@ impl Movie {
             is_bk2: false,
             is_gambatte_vblank: false,
             skip_disk_sram: false,
+            embedded_sram: Vec::new(),
+            vbm_savestate_start: false,
         }
     }
 
@@ -759,6 +763,8 @@ impl Movie {
             is_bk2: false,
             is_gambatte_vblank: false,
             skip_disk_sram: false,
+            embedded_sram: Vec::new(),
+            vbm_savestate_start: false,
         })
     }
 
@@ -896,6 +902,8 @@ impl Movie {
             is_bk2: false,
             is_gambatte_vblank: false,
             skip_disk_sram: false,
+            embedded_sram: Vec::new(),
+            vbm_savestate_start: false,
         })
     }
 
@@ -1234,5 +1242,213 @@ impl Movie {
         movie.boot_combo = 0;
 
         Some(movie)
+    }
+
+    pub fn from_vbm_bytes(data: &[u8], default_sync: SyncBlock) -> Option<Movie> {
+        if data.len() < 0x100 || &data[0..4] != b"VBM\x1A" {
+            return None;
+        }
+        fn u32le(data: &[u8], off: usize) -> u32 {
+            u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+        }
+        if u32le(data, 0x04) != 1 {
+            return None;
+        }
+        let declared_frames = u32le(data, 0x0C) as usize;
+        let rerecords = u32le(data, 0x10) as u64;
+        let start_flags = data[0x14];
+        let controller_flags = data[0x15];
+        let system_flags = data[0x16];
+        let emu_options = data[0x17];
+        if start_flags & 0x03 == 0x03 {
+            return None;
+        }
+        let system_bits = system_flags & 0x07;
+        if system_bits.count_ones() > 1 || system_bits & 0x01 != 0 {
+            return None;
+        }
+        let console_kind = if system_bits & 0x02 != 0 {
+            3
+        } else if system_bits & 0x04 != 0 {
+            2
+        } else {
+            1
+        };
+        let save_off = u32le(data, 0x38) as usize;
+        let ctrl_off = u32le(data, 0x3C) as usize;
+        if ctrl_off < 0x100 || ctrl_off > data.len() {
+            return None;
+        }
+        if save_off != 0 && (save_off < 0x100 || save_off >= ctrl_off) {
+            return None;
+        }
+        let mut controllers: Vec<usize> = (0..4)
+            .filter(|&port| controller_flags & (1 << port) != 0)
+            .collect();
+        if controllers.is_empty() {
+            controllers.push(0);
+        }
+        fn info_text(data: &[u8], begin: usize, end: usize) -> String {
+            let slice = &data[begin..end];
+            let stop = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            String::from_utf8_lossy(&slice[..stop]).trim().to_string()
+        }
+        let author = info_text(data, 0x40, 0x80);
+        let mut sync = default_sync;
+        sync.console_kind = console_kind;
+        sync.rtc_mode = 0;
+        sync.allow_opposites = true;
+        sync.boot_mode = 0;
+        sync.enable_intro = false;
+        let mut movie = Movie::new(sync, 0, 0, "VBA".to_string());
+        movie.author = author;
+        movie.rerecords = rerecords;
+        movie.input_delay = if emu_options & 0x08 != 0 { 1 } else { 0 };
+        movie.vbm_savestate_start = start_flags & 0x01 != 0;
+        movie.skip_disk_sram = movie.vbm_savestate_start;
+        if start_flags & 0x02 != 0 && save_off != 0 {
+            movie.embedded_sram = data[save_off..ctrl_off].to_vec();
+        }
+        let frame_size = controllers.len() * 2;
+        let available = (data.len() - ctrl_off) / frame_size;
+        if available == 0 {
+            return None;
+        }
+        let frames = if declared_frames > 0 {
+            declared_frames.min(available)
+        } else {
+            available
+        };
+        fn word_to_pad(word: u16) -> u8 {
+            let mut byte = 0u8;
+            if word & 0x0001 != 0 { byte |= 0x10; }
+            if word & 0x0002 != 0 { byte |= 0x20; }
+            if word & 0x0004 != 0 { byte |= 0x40; }
+            if word & 0x0008 != 0 { byte |= 0x80; }
+            if word & 0x0010 != 0 { byte |= 0x01; }
+            if word & 0x0020 != 0 { byte |= 0x02; }
+            if word & 0x0040 != 0 { byte |= 0x04; }
+            if word & 0x0080 != 0 { byte |= 0x08; }
+            byte
+        }
+        let mut input_frame: u64 = 0;
+        for frame in 0..frames {
+            let base = ctrl_off + frame * frame_size;
+            let mut p1_byte = 0u8;
+            let mut reset = false;
+            let mut extra = [0u8; 3];
+            for (slot, &port) in controllers.iter().enumerate() {
+                let word = u16::from_le_bytes([
+                    data[base + slot * 2],
+                    data[base + slot * 2 + 1],
+                ]);
+                if port == 0 {
+                    p1_byte = word_to_pad(word);
+                    reset = word & 0x0C00 != 0;
+                } else {
+                    extra[port - 1] = word_to_pad(word);
+                }
+            }
+            if reset {
+                movie.push_reset();
+            } else {
+                movie.push_input(p1_byte);
+                if extra != [0, 0, 0] {
+                    movie.set_extra_input(input_frame, extra);
+                }
+                input_frame += 1;
+            }
+        }
+        Some(movie)
+    }
+
+    pub fn to_vbm_bytes(&self) -> Vec<u8> {
+        fn pad_to_word(byte: u8) -> u16 {
+            let mut word = 0u16;
+            if byte & 0x10 != 0 { word |= 0x0001; }
+            if byte & 0x20 != 0 { word |= 0x0002; }
+            if byte & 0x40 != 0 { word |= 0x0004; }
+            if byte & 0x80 != 0 { word |= 0x0008; }
+            if byte & 0x01 != 0 { word |= 0x0010; }
+            if byte & 0x02 != 0 { word |= 0x0020; }
+            if byte & 0x04 != 0 { word |= 0x0040; }
+            if byte & 0x08 != 0 { word |= 0x0080; }
+            word
+        }
+        let use_sram = !self.embedded_sram.is_empty();
+        let max_extra_port = self
+            .extra_inputs
+            .iter()
+            .flat_map(|(_, ports)| ports.iter().enumerate().filter(|(_, v)| **v != 0).map(|(i, _)| i + 1))
+            .max()
+            .unwrap_or(0);
+        let num_controllers = max_extra_port + 1;
+        let mut records: Vec<[u16; 4]> = Vec::new();
+        let mut input_frame: u64 = 0;
+        for seg in &self.segments {
+            match seg {
+                Segment::Inputs(bytes) => {
+                    for &byte in bytes {
+                        let mut words = [0u16; 4];
+                        words[0] = pad_to_word(byte);
+                        let extra = self.extra_input_at(input_frame);
+                        for port in 1..num_controllers {
+                            words[port] = pad_to_word(extra[port - 1]);
+                        }
+                        records.push(words);
+                        input_frame += 1;
+                    }
+                }
+                Segment::Reset | Segment::PowerCycle => {
+                    let mut words = [0u16; 4];
+                    words[0] = 0x0800;
+                    records.push(words);
+                }
+                Segment::Chapter(_) | Segment::Peripheral(_) => {}
+            }
+        }
+        let frames = records.len() as u32;
+        let mut out = vec![0u8; 0x100];
+        out[0..4].copy_from_slice(b"VBM\x1A");
+        out[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+        let uid = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()) as u32;
+        out[0x08..0x0C].copy_from_slice(&uid.to_le_bytes());
+        out[0x0C..0x10].copy_from_slice(&frames.to_le_bytes());
+        out[0x10..0x14].copy_from_slice(&(self.rerecords as u32).to_le_bytes());
+        out[0x14] = if use_sram { 0x02 } else { 0 };
+        out[0x15] = (1u8 << num_controllers) - 1;
+        out[0x16] = match self.sync.console_kind {
+            2 => 0x04,
+            3 => 0x02,
+            4 => 0x01,
+            _ => 0,
+        };
+        let mut emu_options = 0x40u8;
+        if self.sync.rtc_mode == 0 {
+            emu_options |= 0x04;
+        }
+        if self.input_delay > 0 {
+            emu_options |= 0x08;
+        }
+        out[0x17] = emu_options;
+        out[0x30] = 1;
+        let save_off: u32 = if use_sram { 0x100 } else { 0 };
+        let ctrl_off: u32 = 0x100 + if use_sram { self.embedded_sram.len() as u32 } else { 0 };
+        out[0x38..0x3C].copy_from_slice(&save_off.to_le_bytes());
+        out[0x3C..0x40].copy_from_slice(&ctrl_off.to_le_bytes());
+        let author_bytes = self.author.as_bytes();
+        let author_len = author_bytes.len().min(63);
+        out[0x40..0x40 + author_len].copy_from_slice(&author_bytes[..author_len]);
+        if use_sram {
+            out.extend_from_slice(&self.embedded_sram);
+        }
+        for words in &records {
+            for &word in words.iter().take(num_controllers) {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        out
     }
 }

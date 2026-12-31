@@ -19,6 +19,12 @@ Below is a list of the open-source libraries and components shipped or used in A
 
 Transitive dependencies are resolved by Cargo; see `Cargo.lock` for the exact resolved versions and their respective licenses.
 
+## C Libraries
+
+| Library | Version | License | Upstream |
+| :--- | :--- | :--- | :--- |
+| `rcheevos` | 12.5.0 (vendored in `third_party/rcheevos`) | MIT | https://github.com/RetroAchievements/rcheevos |
+
 ## Assets & Fonts
 
 * **Early GameBoy** (`assets/fonts/Early Gameboy.ttf`) by **Jimmy Campbell** - https://www.dafont.com/early-gameboy.font
