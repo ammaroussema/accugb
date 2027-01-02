@@ -85,7 +85,7 @@ jobs:
 
       - name: Build WASM
         run: |
-          cargo rustc --target wasm32-unknown-unknown --no-default-features --features web --release --lib -- --crate-type=cdylib
+          cargo rustc --target wasm32-unknown-unknown --no-default-features --features web --release --lib --crate-type cdylib
           wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/accugb.wasm
 
       - name: Get version
@@ -111,8 +111,6 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
       - uses: nttld/setup-ndk@v1
         id: setup-ndk
         with:
@@ -130,12 +128,17 @@ jobs:
         run: cargo install cargo-ndk --locked
 
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1"
+        shell: bash
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1"
 
       - name: Build Android native libraries
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-        run: cargo ndk -t arm64-v8a -t armeabi-v7a -o android/app/src/main/jniLibs rustc --release --no-default-features --features mobile --lib -- --crate-type=cdylib
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -o android/app/src/main/jniLibs rustc --release --no-default-features --features mobile --lib --crate-type cdylib
 
       - name: Build APK
         env:
