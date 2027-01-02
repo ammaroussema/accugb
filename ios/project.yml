@@ -12,9 +12,6 @@ targets:
         excludes:
           - Headers/**
           - Info.plist
-    resources:
-      - path: AccuGB/Fonts
-      - path: AccuGB/Assets
     dependencies:
       - framework: Frameworks/AccuGBCore.xcframework
         embed: false

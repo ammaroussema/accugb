@@ -74,13 +74,13 @@ struct ContentView: View {
                             Text(AccuThemes.labels[i]).tag(i)
                         }
                     }
-                    .onChange(of: engine.themeIndex) { _, _ in engine.savePrefs() }
+                    .onChange(of: engine.themeIndex) { _ in engine.savePrefs() }
                     Picker("Model", selection: $engine.hardwareMode) {
                         ForEach(0..<models.count, id: \.self) { i in
                             Text(models[i]).tag(i)
                         }
                     }
-                    .onChange(of: engine.hardwareMode) { _, _ in
+                    .onChange(of: engine.hardwareMode) { _ in
                         engine.savePrefs()
                         engine.reloadCurrentRom()
                     }
@@ -88,7 +88,7 @@ struct ContentView: View {
                         Text("Boot ROM").tag(1)
                         Text("Skip Boot").tag(0)
                     }
-                    .onChange(of: engine.bootMode) { _, _ in
+                    .onChange(of: engine.bootMode) { _ in
                         engine.savePrefs()
                         engine.reloadCurrentRom()
                     }
@@ -98,24 +98,24 @@ struct ContentView: View {
                         Text("GBC Subpx").tag(2)
                         Text("CRT").tag(3)
                     }
-                    .onChange(of: engine.shaderPreset) { _, _ in engine.savePrefs() }
+                    .onChange(of: engine.shaderPreset) { _ in engine.savePrefs() }
                     Toggle("Integer Scale", isOn: $engine.integerScale)
-                        .onChange(of: engine.integerScale) { _, _ in engine.savePrefs() }
+                        .onChange(of: engine.integerScale) { _ in engine.savePrefs() }
                     Toggle("SGB Border", isOn: $engine.sgbBorder)
-                        .onChange(of: engine.sgbBorder) { _, _ in engine.applyVideoSettings() }
+                        .onChange(of: engine.sgbBorder) { _ in engine.applyVideoSettings() }
                     Picker("GBC Color", selection: $engine.gbcColor) {
                         Text("Raw").tag(0)
                         Text("BGB 1.5").tag(1)
                         Text("BGB 1.6").tag(2)
                         Text("GBC").tag(3)
                     }
-                    .onChange(of: engine.gbcColor) { _, _ in engine.applyVideoSettings() }
+                    .onChange(of: engine.gbcColor) { _ in engine.applyVideoSettings() }
                     Picker("High-Pass", selection: $engine.highpassMode) {
                         Text("Accurate").tag(0)
                         Text("Preserve").tag(1)
                         Text("Off").tag(2)
                     }
-                    .onChange(of: engine.highpassMode) { _, _ in engine.applyVideoSettings() }
+                    .onChange(of: engine.highpassMode) { _ in engine.applyVideoSettings() }
                     Button("Next DMG Palette") {
                         engine.gbPalette = (engine.gbPalette + 1) % 13
                         engine.applyVideoSettings()
@@ -125,7 +125,7 @@ struct ContentView: View {
                         engine.applyVideoSettings()
                     }
                     Toggle("WorkBoy Serial", isOn: $engine.workboyEnabled)
-                        .onChange(of: engine.workboyEnabled) { _, _ in engine.applyVideoSettings() }
+                        .onChange(of: engine.workboyEnabled) { _ in engine.applyVideoSettings() }
                     Divider()
                     Button("Pocket Camera Image") { showCamImport = true }
                         .disabled(!engine.hasRom)
@@ -195,7 +195,7 @@ struct ContentView: View {
             contentType: .data,
             defaultFilename: exportName
         ) { _ in }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase) { phase in
             if phase == .background || phase == .inactive {
                 engine.pauseForBackground()
             }
