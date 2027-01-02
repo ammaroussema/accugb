@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
 jobs:
   build:
     strategy:
@@ -86,18 +91,26 @@ jobs:
           cargo rustc --target wasm32-unknown-unknown --no-default-features --features web --release --lib --crate-type cdylib
           wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/accugb.wasm
 
-      - name: Get version
-        id: get_version
-        shell: bash
-        run: |
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-
-      - name: Upload web artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Pages artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions/upload-pages-artifact@v3
         with:
-          name: accugb-${{ steps.get_version.outputs.version }}-web
           path: web
+
+  deploy-pages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [web]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
 
   android:
     runs-on: ubuntu-latest
