@@ -32,6 +32,7 @@ if you have feedback or ideas, feel free to send them through github!
 - release 1.0.1: revamped ui into seperate windows, added video filtering options and tas tools!
 - release 1.0.2: added shaders, gbs player, wav audio recording, improved tas tools and tas support!
 - release 1.0.3: added retroachievements support! (casual mode only for now) and more tas support!
+- release 1.0.4: made a web, android and ios port of the emulator!
 
 --- Credits ---
 - [Oussema Ammar]: hello! this is me! i made the emulator :D

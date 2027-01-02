@@ -1,6 +1,4 @@
 // workboy accessory support!
-#[cfg(not(windows))]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const WB_NONE: u8 = 0xFF;
 pub const WB_REQUIRE_SHIFT: u8 = 0x40;
@@ -96,7 +94,7 @@ fn local_now() -> (i64, BrokenDown) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
 fn local_now() -> (i64, BrokenDown) {
     #[repr(C)]
     struct Tm {
@@ -113,10 +111,7 @@ fn local_now() -> (i64, BrokenDown) {
     unsafe extern "C" {
         fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
     }
-    let unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let unix = crate::time::unix_secs() as i64;
     let mut tm = Tm {
         tm_sec: 0,
         tm_min: 0,
@@ -144,6 +139,12 @@ fn local_now() -> (i64, BrokenDown) {
     } else {
         (unix, civil_from_unix(unix))
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn local_now() -> (i64, BrokenDown) {
+    let unix = crate::time::unix_secs() as i64;
+    (unix, civil_from_unix(unix))
 }
 
 #[cfg(not(windows))]

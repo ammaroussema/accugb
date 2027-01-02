@@ -1411,9 +1411,7 @@ impl Movie {
         let mut out = vec![0u8; 0x100];
         out[0..4].copy_from_slice(b"VBM\x1A");
         out[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
-        let uid = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()) as u32;
+        let uid = crate::time::unix_secs() as u32;
         out[0x08..0x0C].copy_from_slice(&uid.to_le_bytes());
         out[0x0C..0x10].copy_from_slice(&frames.to_le_bytes());
         out[0x10..0x14].copy_from_slice(&(self.rerecords as u32).to_le_bytes());

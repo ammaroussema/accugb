@@ -1,0 +1,32 @@
+name: AccuGB
+options:
+  bundleIdPrefix: com.accugb
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  AccuGB:
+    type: application
+    platform: iOS
+    sources:
+      - path: AccuGB
+        excludes:
+          - Headers/**
+          - Info.plist
+    resources:
+      - path: AccuGB/Fonts
+      - path: AccuGB/Assets
+    dependencies:
+      - framework: Frameworks/AccuGBCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.accugb.ios
+        INFOPLIST_FILE: AccuGB/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: AccuGB/AccuGB-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/AccuGB/Headers
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "1.0.4"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"

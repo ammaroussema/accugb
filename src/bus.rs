@@ -7,9 +7,13 @@ use crate::ppu::{Ppu, PpuMode, SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::serial::Serial;
 use crate::timer::Timer;
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -105,6 +109,7 @@ impl LinkEndpoint {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_link_socket(
     mut stream: TcpStream,
     endpoint: Arc<LinkEndpoint>,

@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="theme-color" content="#1f1f1f">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="mobile-web-app-capable" content="yes">
+    <title>AccuGB</title>
+    <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">
+    <link rel="icon" type="image/png" href="./assets/accugb.png">
+    <link rel="icon" type="image/x-icon" href="./assets/accugb.ico">
+    <link rel="apple-touch-icon" href="./assets/accugb.png">
+    <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+    <header class="menubar">
+        <div class="menu-left">
+            <span class="app-name">AccuGB</span>
+            <label class="menu-btn">
+                Open ROM
+                <input id="rom-input" type="file" accept=".gb,.gbc,.bin,.gbs,.zip" hidden>
+            </label>
+            <button id="btn-pause" class="menu-btn" type="button" disabled>Pause</button>
+            <button id="btn-step" class="menu-btn" type="button" disabled>Step</button>
+            <button id="btn-reset" class="menu-btn" type="button" disabled>Reset</button>
+            <span class="sep"></span>
+            <button id="btn-speed" class="menu-btn" type="button">1x</button>
+            <button id="btn-scale" class="menu-btn" type="button">Integer</button>
+            <button id="btn-mute" class="menu-btn" type="button">Audio On</button>
+            <button id="btn-fullscreen" class="menu-btn" type="button">Full</button>
+        </div>
+        <div class="menu-right">
+            <button id="btn-saves" class="menu-btn" type="button">Saves</button>
+            <button id="btn-tools" class="menu-btn" type="button">Tools</button>
+            <button id="btn-settings" class="menu-btn" type="button">Settings</button>
+            <button id="btn-keys" class="menu-btn" type="button">Keys</button>
+        </div>
+    </header>
+
+    <main id="stage" class="stage">
+        <canvas id="screen" width="160" height="144"></canvas>
+        <canvas id="screen-gl" width="160" height="144" class="hidden"></canvas>
+
+        <div id="empty-state" class="empty-state">
+            <span>Drop a ROM here or press <kbd>Open ROM</kbd></span>
+            <small>.gb .gbc .bin .gbs .zip</small>
+        </div>
+
+        <div id="drop-overlay" class="drop-overlay">Drop ROM to load</div>
+
+        <aside id="saves-panel" class="panel hidden">
+            <div class="panel-title">Save States &amp; SRAM</div>
+            <div class="slot-grid">
+                <button class="panel-btn" data-save-slot="1" type="button" disabled>Save 1</button>
+                <button class="panel-btn" data-load-slot="1" type="button" disabled>Load 1</button>
+                <button class="panel-btn" data-save-slot="2" type="button" disabled>Save 2</button>
+                <button class="panel-btn" data-load-slot="2" type="button" disabled>Load 2</button>
+                <button class="panel-btn" data-save-slot="3" type="button" disabled>Save 3</button>
+                <button class="panel-btn" data-load-slot="3" type="button" disabled>Load 3</button>
+                <button class="panel-btn" data-save-slot="4" type="button" disabled>Save 4</button>
+                <button class="panel-btn" data-load-slot="4" type="button" disabled>Load 4</button>
+            </div>
+            <div class="panel-sep"></div>
+            <div class="slot-grid">
+                <button id="btn-export-sav" class="panel-btn" type="button" disabled>Export .sav</button>
+                <label class="panel-btn file-label disabled" id="lbl-import-sav">
+                    Import .sav
+                    <input id="input-import-sav" type="file" accept=".sav,.srm,.ram" hidden disabled>
+                </label>
+                <button id="btn-export-bess" class="panel-btn" type="button" disabled>Export BESS</button>
+                <label class="panel-btn file-label disabled" id="lbl-import-bess">
+                    Import BESS
+                    <input id="input-import-bess" type="file" accept=".bess,.state" hidden disabled>
+                </label>
+            </div>
+        </aside>
+
+        <aside id="tools-panel" class="panel hidden">
+            <div class="panel-title">Audio &amp; Peripherals</div>
+            <button id="btn-wav" class="panel-btn full-btn" type="button" disabled>Record WAV</button>
+            <div class="panel-sep"></div>
+            <label class="field-check">
+                <input id="opt-workboy" type="checkbox" disabled>
+                <span>WorkBoy Serial</span>
+            </label>
+            <div class="panel-sep"></div>
+            <div class="panel-sub">Pocket Camera</div>
+            <div class="slot-grid">
+                <button id="btn-cam-toggle" class="panel-btn" type="button" disabled>Webcam</button>
+                <label class="panel-btn file-label disabled" id="lbl-cam-img">
+                    Image
+                    <input id="input-cam-img" type="file" accept="image/*" hidden disabled>
+                </label>
+            </div>
+            <video id="cam-video" class="cam-video hidden" autoplay playsinline muted></video>
+            <div class="panel-sep"></div>
+            <div class="panel-sub">GB Printer</div>
+            <div id="printer-gallery" class="printer-gallery">
+                <span class="printer-empty">No prints yet</span>
+            </div>
+        </aside>
+
+        <aside id="settings-panel" class="panel hidden">
+            <div class="panel-title">Settings</div>
+            <label class="field">
+                <span>Theme</span>
+                <select id="opt-theme">
+                    <option value="dark">Dark</option>
+                    <option value="light">Light</option>
+                    <option value="gb-off-white">GB Off-White</option>
+                    <option value="gb-white">GB White</option>
+                    <option value="gb-red">GB Red</option>
+                    <option value="gb-black">GB Black</option>
+                    <option value="gb-green">GB Green</option>
+                    <option value="gb-yellow">GB Yellow</option>
+                    <option value="gb-blue">GB Blue</option>
+                    <option value="gb-hot-pink">GB Hot Pink</option>
+                    <option value="gb-pink">GB Pink</option>
+                    <option value="mgb-silver">MGB Silver</option>
+                    <option value="mgb-purple">MGB Purple</option>
+                    <option value="mgb-ice-blue">MGB Ice Blue</option>
+                    <option value="mgb-emerald">MGB Emerald</option>
+                    <option value="mgb-gold">MGB Gold</option>
+                    <option value="mgb-light-green">MGB Light Green</option>
+                    <option value="gbc-atomic-purple">GBC Atomic Purple</option>
+                    <option value="gbc-berry">GBC Berry</option>
+                    <option value="gbc-dandelion">GBC Dandelion</option>
+                    <option value="gbc-grape">GBC Grape</option>
+                    <option value="gbc-teal">GBC Teal</option>
+                    <option value="gbc-kiwi">GBC Kiwi</option>
+                    <option value="gbc-orange">GBC Orange</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>Model</span>
+                <select id="opt-hardware">
+                    <option value="0">Auto</option>
+                    <option value="1">DMG</option>
+                    <option value="2">DMG-0</option>
+                    <option value="3">MGB</option>
+                    <option value="4">SGB</option>
+                    <option value="5">SGB2</option>
+                    <option value="6">CGB</option>
+                    <option value="7">CGB-0</option>
+                    <option value="8">CGB-E</option>
+                    <option value="9">AGB</option>
+                    <option value="10">AGB-0</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>Boot</span>
+                <select id="opt-boot">
+                    <option value="1">Boot ROM</option>
+                    <option value="0">Skip Boot</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>DMG Palette</span>
+                <select id="opt-gb-pal">
+                    <option value="0">DMG</option>
+                    <option value="1">MGB</option>
+                    <option value="2">BGB</option>
+                    <option value="3">BGB 0.3</option>
+                    <option value="4">Mono</option>
+                    <option value="5">NoGMB</option>
+                    <option value="6">GB Light</option>
+                    <option value="7">GB Kiosk</option>
+                    <option value="8">KiGB</option>
+                    <option value="9">Yellow</option>
+                    <option value="10">Red</option>
+                    <option value="11">Blue</option>
+                    <option value="12">Greys</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>GBC Color</span>
+                <select id="opt-gbc-color">
+                    <option value="3">GBC</option>
+                    <option value="2">BGB 1.6</option>
+                    <option value="1">BGB 1.5</option>
+                    <option value="0">Raw</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>Shader</span>
+                <select id="opt-shader">
+                    <option value="0">Off</option>
+                    <option value="1">Dot-Matrix</option>
+                    <option value="2">GBC Subpx</option>
+                    <option value="3">CRT Scan</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>Blend</span>
+                <select id="opt-blend">
+                    <option value="0">Off</option>
+                    <option value="1">Simple</option>
+                    <option value="2">DMG</option>
+                    <option value="3">GBC</option>
+                    <option value="4">Auto LCD</option>
+                    <option value="5">MGB</option>
+                    <option value="6">DMG Panel</option>
+                    <option value="7">Ghosting</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>High-Pass</span>
+                <select id="opt-highpass">
+                    <option value="0">Accurate</option>
+                    <option value="1">Preserve</option>
+                    <option value="2">Off</option>
+                </select>
+            </label>
+            <label class="field-check">
+                <input id="opt-sgb-border" type="checkbox">
+                <span>SGB Border</span>
+            </label>
+        </aside>
+
+        <aside id="keys-panel" class="panel hidden">
+            <div class="panel-title">Controls</div>
+            <table class="keys-table">
+                <tr><td>D-Pad</td><td>Arrows / WASD</td></tr>
+                <tr><td>B / A</td><td>Z, K / X, J</td></tr>
+                <tr><td>Select / Start</td><td>Shift, Back / Enter</td></tr>
+                <tr><td>Pause / Step</td><td>Space / F</td></tr>
+                <tr><td>Fast Fwd</td><td>Hold Tab</td></tr>
+                <tr><td>Reset / Mute</td><td>R / M</td></tr>
+                <tr><td>Save 1-4</td><td>Shift + 1-4</td></tr>
+                <tr><td>Load 1-4</td><td>1-4</td></tr>
+                <tr><td>Gamepad</td><td>Standard layout</td></tr>
+            </table>
+        </aside>
+
+        <div id="touch-controls" class="touch-controls">
+            <div class="touch-dpad">
+                <button class="t-btn t-up" data-btn="2" type="button">▲</button>
+                <button class="t-btn t-left" data-btn="1" type="button">◀</button>
+                <button class="t-btn t-right" data-btn="0" type="button">▶</button>
+                <button class="t-btn t-down" data-btn="3" type="button">▼</button>
+            </div>
+            <div class="touch-meta">
+                <button class="t-btn t-pill" data-btn="6" type="button">SEL</button>
+                <button class="t-btn t-pill" data-btn="7" type="button">STA</button>
+            </div>
+            <div class="touch-ab">
+                <button class="t-btn t-round" data-btn="5" type="button">B</button>
+                <button class="t-btn t-round" data-btn="4" type="button">A</button>
+            </div>
+        </div>
+    </main>
+
+    <footer class="statusbar">
+        <span id="rom-title" class="rom-title">AccuGB 1.0.4</span>
+        <span id="status" class="status">Ready</span>
+    </footer>
+
+    <script type="module" src="./app.js"></script>
+</body>
+</html>

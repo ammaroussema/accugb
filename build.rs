@@ -1,14 +1,18 @@
 // COMMENT-MARKER: explain the Windows icon resource embedding and why it is Windows-only.
 fn main() {
     #[cfg(windows)]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winres::WindowsResource::new();
         res.set_icon("assets/accugb.ico");
         res.compile().unwrap();
     }
-    build_rcheevos();
+    #[cfg(feature = "ra")]
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
+        build_rcheevos();
+    }
 }
 
+#[cfg(feature = "ra")]
 fn build_rcheevos() {
     let src_dir = std::path::Path::new("third_party/rcheevos/src");
     let mut sources = Vec::new();
@@ -26,6 +30,7 @@ fn build_rcheevos() {
     println!("cargo:rerun-if-changed=third_party/rcheevos");
 }
 
+#[cfg(feature = "ra")]
 fn collect_c_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,

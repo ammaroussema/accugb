@@ -68,3 +68,132 @@ jobs:
         run: |
           chmod -R a+w target/ 2>/dev/null || true
           rm -rf target/ 2>/dev/null || true
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version 0.2.127 --locked
+
+      - name: Build WASM
+        run: |
+          cargo rustc --target wasm32-unknown-unknown --no-default-features --features web --release --lib -- --crate-type=cdylib
+          wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/accugb.wasm
+
+      - name: Get version
+        id: get_version
+        shell: bash
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Upload web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: accugb-${{ steps.get_version.outputs.version }}-web
+          path: web
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1"
+
+      - name: Build Android native libraries
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -o android/app/src/main/jniLibs rustc --release --no-default-features --features mobile --lib -- --crate-type=cdylib
+
+      - name: Build APK
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: gradle -p android assembleDebug --no-daemon
+
+      - name: Get version
+        id: get_version
+        shell: bash
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          cp android/app/build/outputs/apk/debug/app-debug.apk "accugb-${VERSION}-android.apk"
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: accugb-${{ steps.get_version.outputs.version }}-android-apk
+          path: accugb-${{ steps.get_version.outputs.version }}-android.apk
+
+  ios:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build iOS XCFramework
+        run: |
+          chmod +x ios/build-xcframework.sh
+          ./ios/build-xcframework.sh
+
+      - name: Generate Xcode project and build unsigned IPA
+        id: build_ios
+        shell: bash
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          (cd ios && xcodegen generate)
+          xcodebuild \
+            -project ios/AccuGB.xcodeproj \
+            -scheme AccuGB \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          mkdir -p ios/ipa/Payload
+          cp -r ios/build/Build/Products/Release-iphoneos/AccuGB.app ios/ipa/Payload/
+          (cd ios/ipa && zip -r "../../accugb-${VERSION}-ios.ipa" Payload)
+
+      - name: Upload iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: accugb-${{ steps.build_ios.outputs.version }}-ios-ipa
+          path: accugb-${{ steps.build_ios.outputs.version }}-ios.ipa

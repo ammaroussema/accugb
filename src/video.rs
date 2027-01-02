@@ -114,12 +114,8 @@ pub fn gb_palette(mode: GbColors, custom: Option<[u32; 4]>) -> [u32; 4] {
     }
 }
 
-pub fn load_gb_custom_palette(path: &str) -> Option<[u32; 4]> {
-    if path.is_empty() {
-        return None;
-    }
-    let data = std::fs::read(path).ok()?;
-    let text = String::from_utf8_lossy(&data);
+pub fn parse_gb_custom_palette(data: &[u8]) -> Option<[u32; 4]> {
+    let text = String::from_utf8_lossy(data);
     let mut values = Vec::new();
     for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
         let token = token.trim().trim_start_matches('#');
@@ -146,6 +142,15 @@ pub fn load_gb_custom_palette(path: &str) -> Option<[u32; 4]> {
         return Some(palette);
     }
     None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_gb_custom_palette(path: &str) -> Option<[u32; 4]> {
+    if path.is_empty() {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    parse_gb_custom_palette(&data)
 }
 
 pub fn expand5(v: u16) -> u8 {
@@ -190,11 +195,7 @@ fn correct_gamma(raw: [u8; 3], exponent: f32, blue_scale: f32) -> [u8; 3] {
     out
 }
 
-pub fn load_gbc_lut(path: &str) -> Option<Vec<[u8; 3]>> {
-    if path.is_empty() {
-        return None;
-    }
-    let data = std::fs::read(path).ok()?;
+pub fn parse_gbc_lut(data: &[u8]) -> Option<Vec<[u8; 3]>> {
     if data.len() == 32768 * 2 {
         let mut lut = vec![[0u8; 3]; 32768];
         for (i, entry) in lut.iter_mut().enumerate() {
@@ -221,6 +222,15 @@ pub fn load_gbc_lut(path: &str) -> Option<Vec<[u8; 3]>> {
     } else {
         None
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_gbc_lut(path: &str) -> Option<Vec<[u8; 3]>> {
+    if path.is_empty() {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    parse_gbc_lut(&data)
 }
 
 pub fn apply_blend(state: &mut Vec<f32>, ready: &mut bool, rgba: &mut [u8], mode: FrameBlend) {

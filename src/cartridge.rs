@@ -1,5 +1,4 @@
 // the cartridges and their memory bank controllers!
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // the supported mbc types!
@@ -3135,10 +3134,7 @@ impl Cartridge {
 }
 
 fn rtc_epoch_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::time::unix_secs()
 }
 
 fn rtc_seed_from_epoch(secs: u64) -> (u8, u8, u8, u16) {
